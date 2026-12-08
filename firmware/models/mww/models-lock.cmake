@@ -75,3 +75,32 @@ function(kbx_mww_verify_models dir)
     list(LENGTH ARGN verified)
     message(STATUS "kbx_wake: ${verified} wake models match models.lock.json")
 endfunction()
+
+# kbx_mww_manifest_header(<dir> <header> <id>...) writes the pinned manifests' values as
+# KBX_MWW_<ID>_CUTOFF (probability_cutoff), _ARENA (tensor_arena_size) and _WINDOW
+# (sliding_window_size), so the firmware's phrase tables never carry a copy that a
+# retrained model leaves behind. Call it after kbx_mww_verify_models for the same ids.
+function(kbx_mww_manifest_header dir header)
+    file(READ "${dir}/models.lock.json" lock)
+    set(defines "")
+    foreach(id IN LISTS ARGN)
+        string(JSON manifest_name GET "${lock}" models "${id}" manifest)
+        file(READ "${dir}/${manifest_name}" manifest)
+        string(TOUPPER "${id}" up)
+        foreach(pair "CUTOFF:probability_cutoff" "ARENA:tensor_arena_size" "WINDOW:sliding_window_size")
+            string(REPLACE ":" ";" pair "${pair}")
+            list(GET pair 0 name)
+            list(GET pair 1 key)
+            string(JSON value ERROR_VARIABLE err GET "${manifest}" micro "${key}")
+            if(err)
+                message(FATAL_ERROR "kbx_wake: ${dir}/${manifest_name} has no micro.${key}")
+            endif()
+            if(name STREQUAL "CUTOFF")
+                set(value "((float)(${value}))")
+            endif()
+            string(APPEND defines "#define KBX_MWW_${up}_${name} ${value}\n")
+        endforeach()
+    endforeach()
+    file(CONFIGURE OUTPUT "${header}" CONTENT
+         "/* Generated from firmware/models/mww manifests (models-lock.cmake). */\n#pragma once\n${defines}")
+endfunction()

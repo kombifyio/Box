@@ -255,8 +255,8 @@ static bool tud_audio_feature_unit_set_request(uint8_t rhport, audio_control_req
         s_uac_device->volume[request->bChannelNumber] = ((audio_control_cur_2_t const *)buf)->bCur;
         int volume_db = s_uac_device->volume[request->bChannelNumber] / 256; // Convert to dB
         int volume = (volume_db + 50) * 2; // Map to range 0 to 100
-        // KOMBIFY-PATCH: Host darf ausserhalb -50..0 dB anfragen; ohne Clamp
-        // laeuft der uint32_t-Callback ueber. Siehe KOMBIFY-PATCH.md.
+        // KOMBIFY-PATCH: the host may request values outside -50..0 dB; without
+        // the clamp the uint32_t callback argument overflows. See KOMBIFY-PATCH.md.
         if (volume < 0) {
             volume = 0;
         } else if (volume > 100) {

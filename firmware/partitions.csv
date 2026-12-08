@@ -1,6 +1,6 @@
 # Name,   Type, SubType, Offset,   Size
-# OTA-Layout (B5): zwei 6M-App-Slots + otadata, damit Feld-Boxen per
-# esp_https_ota aktualisierbar sind. USB-JTAG-Flash bleibt Recovery.
+# OTA layout (B5): two 6M app slots plus otadata, so boxes in the field can be
+# updated with esp_https_ota. USB-JTAG flashing remains the recovery path.
 nvs,      data, nvs,     0x9000,   24K
 otadata,  data, ota,     0xf000,   8K
 phy_init, data, phy,     0x11000,  4K

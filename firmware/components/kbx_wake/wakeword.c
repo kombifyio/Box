@@ -60,7 +60,9 @@ extern const uint8_t kbx_srmodels_start[];
 extern const uint8_t kbx_srmodels_end[];
 
 /* microWakeWord models (main/CMakeLists.txt kbx_mww_models.S, 16-byte
- * aligned) with their manifest values (firmware/models/mww/<id>.json). */
+ * aligned) with their manifest values (firmware/models/mww/<id>.json), which
+ * the build writes into kbx_mww_manifest.h (models-lock.cmake). */
+#include "kbx_mww_manifest.h"
 extern const uint8_t kbx_mww_kombify_start[], kbx_mww_kombify_end[];
 extern const uint8_t kbx_mww_hey_kombify_start[], kbx_mww_hey_kombify_end[];
 extern const uint8_t kbx_mww_hey_kubi_start[], kbx_mww_hey_kubi_end[];
@@ -72,10 +74,10 @@ typedef struct {
     uint8_t window;       /* manifest sliding_window_size */
 } mww_src_t;
 static const mww_src_t k_mww[] = {
-    { kbx_mww_kombify_start,     kbx_mww_kombify_end,     28344, 5 },
-    { kbx_mww_hey_kombify_start, kbx_mww_hey_kombify_end, 28344, 5 },
-    { kbx_mww_hey_kubi_start,    kbx_mww_hey_kubi_end,    28344, 5 },
-    { kbx_mww_hey_jarvis_start,  kbx_mww_hey_jarvis_end,  22860, 5 },
+    { kbx_mww_kombify_start,     kbx_mww_kombify_end,     KBX_MWW_KOMBIFY_ARENA,     KBX_MWW_KOMBIFY_WINDOW },
+    { kbx_mww_hey_kombify_start, kbx_mww_hey_kombify_end, KBX_MWW_HEY_KOMBIFY_ARENA, KBX_MWW_HEY_KOMBIFY_WINDOW },
+    { kbx_mww_hey_kubi_start,    kbx_mww_hey_kubi_end,    KBX_MWW_HEY_KUBI_ARENA,    KBX_MWW_HEY_KUBI_WINDOW },
+    { kbx_mww_hey_jarvis_start,  kbx_mww_hey_jarvis_end,  KBX_MWW_HEY_JARVIS_ARENA,  KBX_MWW_HEY_JARVIS_WINDOW },
 };
 
 /* Offered phrases (the released set). Only these models are packed into
@@ -109,18 +111,18 @@ static const phrase_t k_phrases[] = {
     { "jarvis",   "Jarvis",   WAKE_ENGINE_ESPSR, "wn9_jarvis_tts",   "thr_jarvis",   0.50f, 0.0f, -1, true },
     { "computer", "Computer", WAKE_ENGINE_ESPSR, "wn9_computer_tts",  "thr_computer", 0.0f, 0.0f, -1, true },
     { "mycroft",  "Mycroft",  WAKE_ENGINE_ESPSR, "wn9_mycroft_tts",  "thr_mycroft",  0.0f, 0.0f, -1, true },
-    /* dev20: microWakeWord. Cutoffs are the manifests' probability_cutoff:
-     * for the own models the lowest cutoff whose validation false accepts
-     * stay under the target (training evaluation; held-out
-     * 0.21, 0.18 and 0.09 per hour), for Hey Jarvis the stock 0.97.
+    /* dev20: microWakeWord. Cutoffs are the manifests' probability_cutoff
+     * (kbx_mww_manifest.h): for the own models the lowest cutoff whose
+     * validation false accepts stay under the target (training evaluation,
+     * evaluations/<id>.json), for Hey Jarvis the stock 0.97.
      * candidate: the manifests' candidate_cutoff where the server verifies
      * the phrase before it connects a provider (two-stage wake word, S5).
      * Hey Jarvis has no evaluation of its own; it takes the C6's 0.50, the
      * value the lab C6 has run since round 3. */
-    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     "thr_kombify",    0.994f, 0.50f, 0, false },
-    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", "thr_heykombify", 0.98f,  0.50f, 1, false },
-    { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    "thr_heykubi",    0.998f, 0.50f, 2, false },
-    { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  "thr_heyjarvis",  0.97f,  0.50f, 3, true },
+    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     "thr_kombify",    KBX_MWW_KOMBIFY_CUTOFF,     0.50f, 0, false },
+    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", "thr_heykombify", KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.50f, 1, false },
+    { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    "thr_heykubi",    KBX_MWW_HEY_KUBI_CUTOFF,    0.50f, 2, false },
+    { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  "thr_heyjarvis",  KBX_MWW_HEY_JARVIS_CUTOFF,  0.50f, 3, true },
 };
 #define PHRASE_COUNT ((int)(sizeof(k_phrases) / sizeof(k_phrases[0])))
 #define NVS_KEY_PHRASE     "phrase_v1"

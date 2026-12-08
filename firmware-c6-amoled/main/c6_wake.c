@@ -13,6 +13,7 @@
 #include "cloud_auth.h"
 #include "net_wifi.h"
 #include "wakeword_mww.h"
+#include "kbx_mww_manifest.h"
 
 static const char *TAG = "c6_wake";
 
@@ -35,15 +36,17 @@ typedef struct {
     float candidate;
 } phrase_t;
 
-/* Arena sizes, windows and cutoffs are the manifests' values, as on the S3
- * Box (firmware/main/wakeword.c k_phrases). */
+/* Arena sizes, windows and cutoffs are the manifests' values, which the build
+ * writes into kbx_mww_manifest.h (models-lock.cmake), as on the S3 Box. */
 static const phrase_t K[C6_WAKE_COUNT] = {
-    [C6_WAKE_KOMBIFY] = { "kombify", "Kombify", kbx_mww_kombify_start, kbx_mww_kombify_end, 28344, 5, 0.994f, 0.5f },
+    [C6_WAKE_KOMBIFY] = { "kombify", "Kombify", kbx_mww_kombify_start, kbx_mww_kombify_end, KBX_MWW_KOMBIFY_ARENA,
+                          KBX_MWW_KOMBIFY_WINDOW, KBX_MWW_KOMBIFY_CUTOFF, 0.5f },
     [C6_WAKE_HEY_KOMBIFY] = { "hey_kombify", "Hey Kombify", kbx_mww_hey_kombify_start, kbx_mww_hey_kombify_end,
-                              28344, 5, 0.98f, 0.5f },
-    [C6_WAKE_HEY_KUBI] = { "hey_kubi", "Hey Kubi", kbx_mww_hey_kubi_start, kbx_mww_hey_kubi_end, 28344, 5, 0.998f, 0.5f },
-    [C6_WAKE_HEY_JARVIS] = { "hey_jarvis", "Hey Jarvis", kbx_mww_hey_jarvis_start, kbx_mww_hey_jarvis_end, 22860,
-                             5, 0.97f, 0.5f },
+                              KBX_MWW_HEY_KOMBIFY_ARENA, KBX_MWW_HEY_KOMBIFY_WINDOW, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.5f },
+    [C6_WAKE_HEY_KUBI] = { "hey_kubi", "Hey Kubi", kbx_mww_hey_kubi_start, kbx_mww_hey_kubi_end, KBX_MWW_HEY_KUBI_ARENA,
+                           KBX_MWW_HEY_KUBI_WINDOW, KBX_MWW_HEY_KUBI_CUTOFF, 0.5f },
+    [C6_WAKE_HEY_JARVIS] = { "hey_jarvis", "Hey Jarvis", kbx_mww_hey_jarvis_start, kbx_mww_hey_jarvis_end,
+                             KBX_MWW_HEY_JARVIS_ARENA, KBX_MWW_HEY_JARVIS_WINDOW, KBX_MWW_HEY_JARVIS_CUTOFF, 0.5f },
 };
 
 #define FRAME 320                     /* 20 ms at 16 kHz */

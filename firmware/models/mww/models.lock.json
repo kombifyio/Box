@@ -36,28 +36,52 @@
       "training": null
     },
     "hey_kubi": {
-      "bytes": 60912,
+      "bytes": 60800,
       "evaluation": {
-        "candidate": "insufficient_evidence",
+        "candidate": "fail",
         "candidate_cutoff": 0.5,
-        "candidate_test_false_accepts_per_hour": 2.981,
+        "candidate_test_false_accepts_per_hour": 1.235,
         "contract": "kombify.mww.evaluation.v1",
-        "cutoff": 0.998,
+        "cutoff": 0.83,
         "qualified": false,
-        "recall_seen_voices_noisy": 0.8156,
-        "sha256": "sha256:8f6ce73860d5e695ecde6953addb033322e0f3d328ada615e9985bb29060832e",
-        "standalone": "fail",
+        "recall_seen_voices_noisy": 0.91,
+        "sha256": "sha256:1eb2cd2253f9b9c5b8e64d09146f00e268af2c4738cfccf28522d5ee30d67dde",
+        "standalone": "insufficient_evidence",
         "test_ambient_hours": 33.21,
-        "test_false_accepts_per_hour": 0.09,
-        "unseen_voice_recall": null
+        "test_false_accepts_per_hour": 0.241,
+        "unseen_voice_recall": {
+          "de": {
+            "candidate_clean": 0.9628,
+            "candidate_noisy": 0.9358,
+            "clean": 0.9122,
+            "clips": 296,
+            "noisy": 0.8615
+          },
+          "en": {
+            "candidate_clean": 0.944,
+            "candidate_noisy": 0.9267,
+            "clean": 0.8894,
+            "clips": 696,
+            "noisy": 0.852
+          }
+        }
       },
       "file": "hey_kubi.tflite",
       "license": "LicenseRef-kombify-Wake-Word-Model",
       "manifest": "hey_kubi.json",
-      "manifest_sha256": "sha256:57c76c42c70dea7019357b57b8e7893b845de6ebeaebe06740e084414975a54b",
+      "manifest_sha256": "sha256:76eeaa52180e1f43b4c8e664d39fa6c3cb9bc1437a9dda304f7c0d85ae926b18",
       "origin": "kombify microWakeWord training pipeline",
-      "sha256": "sha256:94bba645da7e25498c16b93a68a377dad34d56d8e68c2a4a007006e104b8e554",
-      "training": null
+      "sha256": "sha256:52061d97768c8e0cce62bb0184bd0a3830e590bc0227210e64f4ecddbbbed046",
+      "training": {
+        "feature_sets": {
+          "adversarial": "sha256:1165c2d8f2890f784207c13721b667f52b4c2d722b55c11da1ed6dc8d72af4bc",
+          "negative_ambient": "sha256:9377d13c493d39a4e3acf850db2b9a0b6e3b1b0794622bd7e3e6df4133f8b20a",
+          "negative_no_speech": "sha256:c4b225b1e4f9ac0d4cc03127bf029341aea9531024392f6b93cdb182a7d4d4a9",
+          "negative_speech": "sha256:b42f2ec7d6238fdc39f4b6a3408acfe184389189ac2fdee8a488c2e80dbbe7dc",
+          "wakeword": "sha256:94c3856395b26b96b53ff9305719bd72a49f59c4c3711d521b1ee29140db6f90"
+        },
+        "receipt_sha256": "sha256:2eedd24d47f3810cbaa21f2d5440505a2b2cae893cd066d4eb563e2cd81c19b2"
+      }
     },
     "kombify": {
       "bytes": 60912,

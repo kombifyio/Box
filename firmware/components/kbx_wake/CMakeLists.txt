@@ -62,6 +62,9 @@ add_dependencies(${COMPONENT_LIB} kbx_srmodels_bin)
 set(kbx_mww_dir "${kbx_project_dir}/models/mww")
 include("${kbx_mww_dir}/models-lock.cmake")
 kbx_mww_verify_models("${kbx_mww_dir}" kombify hey_kombify hey_kubi hey_jarvis stop)
+kbx_mww_manifest_header("${kbx_mww_dir}" "${CMAKE_CURRENT_BINARY_DIR}/kbx_mww_manifest.h"
+    kombify hey_kombify hey_kubi hey_jarvis)
+target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set(kbx_mww_files "${kbx_mww_dir}/kombify.tflite" "${kbx_mww_dir}/hey_kombify.tflite"
     "${kbx_mww_dir}/hey_kubi.tflite" "${kbx_mww_dir}/hey_jarvis.tflite" "${kbx_mww_dir}/stop.tflite")
 set(kbx_mww_asm "${CMAKE_CURRENT_BINARY_DIR}/kbx_mww_models.S")

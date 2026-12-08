@@ -40,6 +40,9 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE KBX_VOICE_TEXT_LIMIT=8192U
 set(kbx_mww_dir "${kbx_shared}/../models/mww")
 include("${kbx_mww_dir}/models-lock.cmake")
 kbx_mww_verify_models("${kbx_mww_dir}" kombify hey_kombify hey_kubi hey_jarvis)
+kbx_mww_manifest_header("${kbx_mww_dir}" "${CMAKE_CURRENT_BINARY_DIR}/kbx_mww_manifest.h"
+    kombify hey_kombify hey_kubi hey_jarvis)
+target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set(kbx_mww_files "${kbx_mww_dir}/kombify.tflite" "${kbx_mww_dir}/hey_kombify.tflite"
     "${kbx_mww_dir}/hey_kubi.tflite" "${kbx_mww_dir}/hey_jarvis.tflite")
 set(kbx_mww_asm "${CMAKE_CURRENT_BINARY_DIR}/kbx_mww_models.S")

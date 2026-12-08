@@ -14,7 +14,7 @@ mitigation if you have one. Never include live credentials or personal data.
 
 ## Response Targets
 
-- Acknowledgement: within 48 hours
+- Acknowledgement: we aim to acknowledge reports within 72 hours on a best-effort basis. There is no service-level agreement during the Public Beta.
 - High and Critical severity: fix or mitigation within 14 days
 - Lower severity: scheduled into the normal release process
 

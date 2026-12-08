@@ -103,8 +103,8 @@ extern "C" {
 #define CFG_TUD_ENDPOINT0_SIZE    64
 #endif
 
-// KOMBIFY-PATCH: CDC-ACM-Logport neben der USB-Audio-Funktion. Traegt den
-// KBX-Kommandokanal (Offline-Inbetriebnahme). Siehe KOMBIFY-PATCH.md.
+// KOMBIFY-PATCH: CDC-ACM log port next to the USB audio function. It carries
+// the KBX command channel (offline provisioning). See KOMBIFY-PATCH.md.
 #define CFG_TUD_CDC               1
 #define CFG_TUD_CDC_RX_BUFSIZE    64
 #define CFG_TUD_CDC_TX_BUFSIZE    1024
