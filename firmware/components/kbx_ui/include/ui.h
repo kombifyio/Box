@@ -38,6 +38,7 @@ typedef struct {
     i18n_id_t info_id;
     bool lock;              /* child-lock tap: pill shows the unlock hint */
     int lock_remaining;     /* >0 taps left, 0 = unlocked                 */
+    bool wake;              /* wake phrase changed by a key: pill names it */
 } ui_transient_t;
 void ui_overlays_transient(ui_transient_t *out);
 
@@ -47,6 +48,9 @@ void ui_notify_tap(void);        /* tap (talk start/stop runs in touch.c) */
 void ui_notify_longpress(void);  /* same as talk_denied(I18N_NOT_READY) */
 void ui_notify_talk_denied(i18n_id_t reason); /* one-line why talk did not start (localised at render) */
 void ui_notify_swipe(int dir);   /* vertical swipe (+1 up / -1 down) */
+/* buttons.c changed the wake phrase or switched the wake word on: the
+ * scene's pill briefly names the active phrase. */
+void ui_notify_wake_phrase(void);
 void ui_notify_settings(bool open); /* set panel target state (animated) */
 void ui_notify_cloud_pairing(void);
 bool ui_pairing_is_open(void);

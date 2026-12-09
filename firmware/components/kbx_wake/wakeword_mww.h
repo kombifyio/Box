@@ -44,6 +44,10 @@ int mww_feed(mww_t *m, const int16_t *pcm, int samples, bool *hit);
 /* Last invocation's probability and the window mean at the last hit, 0..1. */
 float mww_last_probability(const mww_t *m);
 float mww_hit_mean(const mww_t *m);
+/* The highest sliding-window mean seen since the last call (0 when none was
+ * computed, e.g. during the 1 s cool-off after a reset or a hit), then cleared.
+ * The detector reads it once per frame to see a near miss that did not fire. */
+float mww_take_peak_mean(mww_t *m);
 size_t mww_arena_size(const mww_t *m);
 size_t mww_arena_used(const mww_t *m);
 

@@ -78,7 +78,8 @@ endfunction()
 
 # kbx_mww_manifest_header(<dir> <header> <id>...) writes the pinned manifests' values as
 # KBX_MWW_<ID>_CUTOFF (probability_cutoff), _ARENA (tensor_arena_size) and _WINDOW
-# (sliding_window_size), so the firmware's phrase tables never carry a copy that a
+# (sliding_window_size) and KBX_MWW_<ID>_TAG (the first six hex digits of the model's
+# pinned SHA-256, the short tag that binds stored wake tuning to one model), so the firmware's phrase tables never carry a copy that a
 # retrained model leaves behind. Call it after kbx_mww_verify_models for the same ids.
 function(kbx_mww_manifest_header dir header)
     file(READ "${dir}/models.lock.json" lock)
@@ -87,6 +88,10 @@ function(kbx_mww_manifest_header dir header)
         string(JSON manifest_name GET "${lock}" models "${id}" manifest)
         file(READ "${dir}/${manifest_name}" manifest)
         string(TOUPPER "${id}" up)
+        string(JSON model_digest GET "${lock}" models "${id}" sha256)
+        string(SUBSTRING "${model_digest}" 7 6 model_tag)
+        string(APPEND defines "#define KBX_MWW_${up}_TAG \"${model_tag}\"
+")
         foreach(pair "CUTOFF:probability_cutoff" "ARENA:tensor_arena_size" "WINDOW:sliding_window_size")
             string(REPLACE ":" ";" pair "${pair}")
             list(GET pair 0 name)

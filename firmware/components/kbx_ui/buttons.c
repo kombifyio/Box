@@ -5,8 +5,18 @@
  *   KEY  short press -> talk (same action as an orb tap)
  *   KEY  hold 800 ms -> local mute latch
  *   BOOT short press -> volume +8, from 100 back to 20
+ *   BOOT double-tap  -> next wake phrase, after the last one the first again;
+ *                       a wake word switched off turns on with its phrase.
+ *                       The pill names the new phrase for 2 s and the idle
+ *                       screen keeps naming the active one (ui_scene.c).
+ *                       Persisted and synced to the account like the Quick
+ *                       Settings row of the touch boards.
  *   BOOT hold 800 ms -> account pairing sheet with the QR code (starts
  *                       pairing when unpaired); held again it closes
+ * A lone BOOT tap steps the volume once no second press followed within
+ * 350 ms. While the volume pill shows (1.6 s after a step) every further tap
+ * steps at once and nothing counts as a double-tap, so a volume ramp stays a
+ * ramp. A tap followed by a hold is the hold alone.
  * Both keys are active low with 10K pull-ups on the board; polled every
  * 20 ms, which is also the debounce. The child lock is kept for the
  * settings panel but has no unlock gesture without touch, so the board
@@ -26,16 +36,19 @@
 #include "talk_action.h"
 #include "touch.h"
 #include "ui.h"
+#include "wakeword.h"
 
 static const char *TAG = "kbx_buttons";
 
-#define BTN_POLL_MS     20
-#define BTN_LONG_US     800000
-#define BTN_VOLUME_STEP 8
-#define BTN_VOLUME_WRAP 20
+#define BTN_POLL_MS        20
+#define BTN_LONG_US        800000
+#define BTN_DOUBLE_US      350000   /* release to the second press of a double-tap */
+#define BTN_VOLUME_RAMP_US 1600000  /* the volume pill's time (ui_overlays.c VOLHINT_US) */
+#define BTN_VOLUME_STEP    8
+#define BTN_VOLUME_WRAP    20
 
 static esp_err_t s_init_err = ESP_ERR_INVALID_STATE;
-static volatile uint32_t s_key_taps, s_key_holds, s_boot_taps, s_boot_holds;
+static volatile uint32_t s_key_taps, s_key_holds, s_boot_taps, s_boot_doubles, s_boot_holds;
 
 i2c_master_bus_handle_t touch_i2c_bus(void) { return NULL; }
 bool touch_is_locked(void) { return false; }
@@ -51,10 +64,12 @@ void touch_get_point(int *x, int *y, bool *pressed)
 
 void touch_log_status(void)
 {
-    ESP_LOGI(TAG, "buttons: init=%s key=%d boot=%d taps=%u holds=%u boot_taps=%u boot_holds=%u",
+    ESP_LOGI(TAG, "buttons: init=%s key=%d boot=%d taps=%u holds=%u boot_taps=%u boot_doubles=%u "
+             "boot_holds=%u",
              esp_err_to_name(s_init_err), gpio_get_level(KEY_BUTTON_GPIO),
              gpio_get_level(BOOT_BUTTON_GPIO), (unsigned)s_key_taps,
-             (unsigned)s_key_holds, (unsigned)s_boot_taps, (unsigned)s_boot_holds);
+             (unsigned)s_key_holds, (unsigned)s_boot_taps, (unsigned)s_boot_doubles,
+             (unsigned)s_boot_holds);
 }
 
 static void boot_volume_step(void)
@@ -88,11 +103,40 @@ static void boot_pairing(void)
     ESP_LOGI(TAG, "boot hold -> pairing sheet (paired=%d)", (int)status.paired);
 }
 
+/* The Quick Settings phrase row of the touch boards (ui_overlays.c
+ * on_wake_phrase_clicked): the next phrase, after the last one the first
+ * again. A wake word switched off (Studio or Cloud) turns on with the phrase
+ * it had, so a double-tap always ends on a listening wake word. Both setters
+ * return at once; persistence and the model switch run on the detector task.
+ * The note hands the change to the account write-back, so the Cloud settings
+ * document follows. */
+static void boot_wake_cycle(void)
+{
+    wakeword_status_t st;
+    wakeword_get_status(&st);
+    const int n = wakeword_phrase_count();
+    const int cur = wakeword_get_phrase();
+    bool changed = false;
+    if (!st.enabled) {
+        changed = wakeword_set_enabled(true) == ESP_OK;
+    } else if (n > 1) {
+        changed = wakeword_set_phrase((cur + 1) % n) == ESP_OK;
+    }
+    if (changed) device_config_note_local_change();
+    ui_notify_wake_phrase();
+    wakeword_get_status(&st);
+    ESP_LOGI(TAG, "boot double-tap -> wake %s, phrase \"%s\"%s", st.enabled ? "on" : "off",
+             wakeword_phrase_text(wakeword_get_phrase()), changed ? "" : " (unchanged)");
+}
+
 static void buttons_task(void *arg)
 {
     (void)arg;
-    int64_t key_down_us = 0, boot_down_us = 0;
+    int64_t key_down_us = 0, boot_down_us = 0, boot_tap_us = 0;
+    int64_t volume_us = -BTN_VOLUME_RAMP_US;   /* last volume step */
     bool key_held = false, key_hold_fired = false, boot_held = false, boot_hold_fired = false;
+    bool boot_tap_pending = false;   /* a released tap waits for a second press */
+    bool boot_second = false;        /* this press began inside the double-tap window */
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(BTN_POLL_MS));
         const int64_t now = esp_timer_get_time();
@@ -117,16 +161,33 @@ static void buttons_task(void *arg)
         }
         key_held = key;
 
+        /* No second press within the window: the lone tap steps the volume. */
+        if (boot_tap_pending && now - boot_tap_us >= BTN_DOUBLE_US) {
+            boot_tap_pending = false;
+            boot_volume_step();
+            volume_us = now;
+        }
         if (boot && !boot_held) {
             boot_down_us = now;
             boot_hold_fired = false;
+            boot_second = boot_tap_pending;   /* the waiting tap joins this press */
+            boot_tap_pending = false;
         } else if (boot && !boot_hold_fired && now - boot_down_us >= BTN_LONG_US) {
-            boot_hold_fired = true;
+            boot_hold_fired = true;           /* after a tap too: the hold alone */
             s_boot_holds++;
             boot_pairing();
         } else if (!boot && boot_held && !boot_hold_fired) {
             s_boot_taps++;
-            boot_volume_step();
+            if (boot_second) {
+                s_boot_doubles++;
+                boot_wake_cycle();
+            } else if (now - volume_us < BTN_VOLUME_RAMP_US) {
+                boot_volume_step();           /* volume ramp: steps at once */
+                volume_us = now;
+            } else {
+                boot_tap_pending = true;
+                boot_tap_us = now;
+            }
         }
         boot_held = boot;
     }
@@ -145,7 +206,7 @@ esp_err_t touch_init(void)
         s_init_err = ESP_ERR_NO_MEM;
         return s_init_err;
     }
-    ESP_LOGI(TAG, "buttons up: KEY GPIO%d tap=talk hold=mute, BOOT GPIO%d tap=volume hold=pairing",
-             KEY_BUTTON_GPIO, BOOT_BUTTON_GPIO);
+    ESP_LOGI(TAG, "buttons up: KEY GPIO%d tap=talk hold=mute, BOOT GPIO%d tap=volume double=wake "
+             "hold=pairing", KEY_BUTTON_GPIO, BOOT_BUTTON_GPIO);
     return ESP_OK;
 }

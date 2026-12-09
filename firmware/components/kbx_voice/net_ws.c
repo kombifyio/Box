@@ -18,6 +18,7 @@
  *  - s_lock NULL guards for the boot-window race; s_session_id lock-protected.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <math.h>
 #include <string.h>
@@ -46,6 +47,7 @@
 #include "device_config.h"
 #include "edge_sync.h"
 #include "i18n.h"
+#include "kbx_tls.h"
 #include "net_wifi.h"
 #include "net_ws.h"
 #include "session_url.h"
@@ -59,6 +61,14 @@
 /* overlays/esp_websocket_client.c (KOMBIFY-PATCH): lock-free writability
  * probe of the connected socket; >0 writable, 0 not now, <0 error. */
 int esp_websocket_client_kbx_writable(esp_websocket_client_handle_t client, int timeout_ms);
+/* overlays/esp_websocket_client.c (KOMBIFY-PATCH): the wss transport's TLS
+ * parent comes from this factory (kbx_tls) instead of the stock SSL one. */
+void esp_websocket_client_kbx_set_tls_parent(esp_transport_handle_t (*factory)(void));
+
+static esp_transport_handle_t ws_tls_parent(void)
+{
+    return kbx_tls_transport_init("ws");
+}
 
 static const char *TAG = "net_ws";
 
@@ -139,7 +149,7 @@ static uint32_t s_revision;
 static uint32_t s_session_revision;
 static bool s_cloud_session;
 /* Voice route (D-2026-11-07-09): a cloud-paired box (a signed-in account)
- * always talks to the person's kombify Companion (registered kombify-ai
+ * always talks to the person's Companion (registered kombify-ai
  * harness with Assist history, memory and equipment). The plain SpeechKit
  * voice agent answers a self-hosted server (no account) and a request whose
  * Companion session cannot be opened (s_turn_fast), and says so. There is no
@@ -166,6 +176,7 @@ static char s_ticket_expires[48];
 #define WARM_RETRY_MIN_US ((int64_t)30 * 1000 * 1000)
 #define WARM_RETRY_MAX_US ((int64_t)600 * 1000 * 1000)
 static esp_http_client_handle_t s_api;
+static esp_transport_handle_t s_api_transport; /* kbx_tls, owned here */
 static volatile bool s_api_open;
 static bool s_api_warm;      /* last response left the connection reusable */
 static char s_api_host[96];
@@ -505,7 +516,9 @@ static void queue_conversation_mode(bool initial)
     s_mode_initial = initial;
     s_mode_deadline_us = esp_timer_get_time() + TALK_STARTUP_US;
     s_no_input_deadline_us = 0;
-    box_status_set(KBX_HOST_WAKE);
+    /* While the microphone records, the FIFO keeps every word through the
+     * request: the display stays on listening. */
+    if (!s_talk_active) box_status_set(KBX_HOST_WAKE);
 }
 
 static void clear_pcm(bool valid)
@@ -853,6 +866,11 @@ static void api_drop(void)
         esp_http_client_cleanup(s_api);
         s_api = NULL;
     }
+    /* esp_http_client never destroys a custom transport. */
+    if (s_api_transport) {
+        esp_transport_destroy(s_api_transport);
+        s_api_transport = NULL;
+    }
     s_api_warm = false;
     s_api_open = false;
     s_api_host[0] = '\0';
@@ -870,13 +888,18 @@ static bool url_host(const char *url, char *out, size_t capacity)
     return true;
 }
 
-/* One client per API host. A host change drops the old TLS connection. */
+/* One client per API host. A host change drops the old TLS connection. The
+ * connection runs over kbx_tls: a reconnect after the server reset the idle
+ * connection resumes the TLS session instead of a full handshake. */
 static esp_http_client_handle_t api_client(const char *url)
 {
     char host[sizeof(s_api_host)];
     if (!url_host(url, host, sizeof(host))) return NULL;
     if (s_api && strcmp(host, s_api_host) != 0) api_drop();
     if (!s_api) {
+        /* https only; without the transport the stock SSL one is used. */
+        if (!s_api_transport && strncmp(url, "https://", 8) == 0)
+            s_api_transport = kbx_tls_transport_init("api");
         esp_http_client_config_t cfg = {
             .url = url,
             .crt_bundle_attach = esp_crt_bundle_attach,
@@ -889,9 +912,13 @@ static esp_http_client_handle_t api_client(const char *url)
             .keep_alive_idle = 20,
             .keep_alive_interval = 5,
             .keep_alive_count = 3,
+            .transport = s_api_transport,
         };
         s_api = esp_http_client_init(&cfg);
-        if (!s_api) return NULL;
+        if (!s_api) {
+            api_drop();
+            return NULL;
+        }
         strlcpy(s_api_host, host, sizeof(s_api_host));
         s_api_warm = false;
         s_api_open = true;
@@ -1127,12 +1154,12 @@ static esp_err_t mint_session(bool prepare, uint32_t epoch)
             "\"target_agent_id\":\"%s\",\"ai_session_id\":\"%s\","
             "\"harness_id\":\"kombify-ai\",\"composer_surface\":\"box\"", target, s_assist_session_id);
     } else {
-        /* The fast route names its surface too: on kombify Cloud the Gateway
+        /* The fast route names its surface too: on Cloud the Gateway
          * then delegates the server-side tool credential to SpeechKit for this
          * session (consent and entitlements permitting). The Box never sees it. */
         strlcpy(s_mint_fields, cloud ? "\"composer_surface\":\"box\"" : "", sizeof(s_mint_fields));
     }
-    /* On kombify Cloud the session counts against this board, never against
+    /* On Cloud the session counts against this board, never against
      * the account's other boards: name the edge device id of this mint's own
      * account, once a check-in confirmed it (else the body names none). */
     char device[64] = "";
@@ -1482,7 +1509,10 @@ static void handle_ws_text(const char *buf, size_t length)
             /* Two-stage wake word: the server holds the turn at "verifying"
              * while it transcribes the pre-roll and the phrase. The uplink
              * streams from now on (the candidate may still be accepted), but
-             * the display stays on listening: the person is speaking. */
+             * the display stays on listening: the person is speaking. The
+             * server reads only audio while it verifies, so the governed mode
+             * request waits for "listening" (send_pending_mode) and does not
+             * hold the uplink here. */
             const bool verifying = cJSON_IsString(js) && !strcmp(js->valuestring, "verifying");
             if (verifying && !s_media_ready) {
                 s_media_ready = true;
@@ -1493,7 +1523,10 @@ static void handle_ws_text(const char *buf, size_t length)
                 s_t_buffered_ms = (uint32_t)s_pcm.count * 20U;
                 xSemaphoreGive(s_pcm_lock);
                 box_status_set(KBX_HOST_LISTENING);
-            } else if (cJSON_IsString(js) && !strcmp(js->valuestring, "listening") && !s_media_ready) {
+            } else if (cJSON_IsString(js) && !strcmp(js->valuestring, "listening") &&
+                       (!s_media_ready || !s_turn_listened)) {
+                /* Also after "verifying": the provider is connected now, so a
+                 * pending mode request may go out. */
                 s_media_ready = true;
                 s_turn_listened = true;
                 s_request_deadline_us = esp_timer_get_time() + s_talk_max_us;
@@ -1505,19 +1538,23 @@ static void handle_ws_text(const char *buf, size_t length)
                     xSemaphoreGive(s_pcm_lock);
                 }
                 /* Input already ended by a second tap: the buffered turn is
-                 * now being delivered, so the next visible phase is thinking. */
-                box_status_set(s_mode_pending ? KBX_HOST_WAKE :
-                    (s_talk_active ? KBX_HOST_LISTENING : KBX_HOST_THINKING));
+                 * now being delivered, so the next visible phase is thinking.
+                 * While the microphone records, the FIFO keeps every word
+                 * through a pending mode request: that is listening. */
+                box_status_set(s_talk_active ? KBX_HOST_LISTENING :
+                    s_mode_pending ? KBX_HOST_WAKE : KBX_HOST_THINKING);
             }
         } else if (strcmp(type, "wake_verified") == 0) {
             /* The server matched the phrase: this is an ordinary turn now. */
             s_wake_verified = true;
+            wakeword_note_verdict(true);
             ESP_LOGI(TAG, "wake candidate verified by the server: %d ms after the hit",
                      (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
         } else if (strcmp(type, "wake_rejected") == 0) {
             /* Expected outcome of a low on-device cutoff: the phrase did not
              * match. The turn ends without an error card. */
             s_wake_rejected = true;
+            wakeword_note_verdict(false);
             ESP_LOGI(TAG, "wake candidate rejected by the server: %d ms after the hit",
                      (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
         } else if (strcmp(type, "error") == 0) {
@@ -1742,10 +1779,16 @@ static int build_start_locked(char *start_frame, size_t capacity)
              voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
              wakeword_phrase_id(wakeword_get_phrase()));
     if (s_session_agent) { /* only ever set for a Cloud session (bench mock aside) */
+        /* No media provider: the server takes the voice model the account
+         * (or this device) chose for the bound Companion. The Aura voice is
+         * only a hint; the server drops it for a provider that has no Aura
+         * voices. The wake candidate goes along so the server verifies it and
+         * cuts the phrase off, and the Companion hears the request instead of
+         * the wake word. */
         return snprintf(start_frame, capacity,
-            "{\"type\":\"start\",\"media_provider\":\"deepgram\",\"media_transport\":\"websocket\",%s,"
+            "{\"type\":\"start\",\"media_transport\":\"websocket\",%s,"
             "\"conversation_control\":{\"version\":1,\"mode\":\"oneshot\"},"
-            "\"activity_detection\":{\"automatic\":true}}", lang);
+            "\"activity_detection\":{\"automatic\":true}%s}", lang, wake_block);
     }
     /* Front door: a plain session asks the server to recognise spoken mode
      * commands and Companion requests in the final transcript and to answer
@@ -2134,13 +2177,31 @@ static void forget_session(void)
     memset(s_session_auth, 0, sizeof(s_session_auth));
 }
 
+/* The WebSocket's TLS handshake to the server host runs while the session is
+ * minted; ws_dial's transport takes the socket (kbx_tls.h). */
+static void preconnect_ws(void)
+{
+    char base[NET_WS_URL_MAX];
+    char host[64];
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    strlcpy(base, s_url, sizeof(base));
+    xSemaphoreGive(s_lock);
+    if (strncmp(base, "https://", 8) != 0 || !url_host(base, host, sizeof(host))) return;
+    int port = 443;
+    const char *p = base + 8 + strlen(host);
+    if (*p == ':') port = atoi(p + 1);
+    kbx_tls_preconnect(host, port, "ws");
+}
+
 static esp_err_t open_session(void)
 {
     s_heap_at_open = esp_get_free_heap_size();
     memset(&s_attempt_err, 0, sizeof(s_attempt_err));
     s_session_end_seen = false;
+    if (!s_client || s_ws_dropped) preconnect_ws();
     esp_err_t err = acquire_session();
     if (err != ESP_OK) {
+        kbx_tls_preconnect_cancel();
         set_session_id("");
         memset(s_session_auth, 0, sizeof(s_session_auth));
         return err;
@@ -2173,6 +2234,7 @@ static esp_err_t open_session(void)
 
     err = ws_dial();
     if (err != ESP_OK) {
+        kbx_tls_preconnect_cancel();
         attempt_error(KBX_VOICE_ERR_UNKNOWN, 0, err == ESP_ERR_NO_MEM ? "ws_init" : "ws_start");
         forget_session(); /* do not orphan the server session */
         return err;
@@ -2215,6 +2277,7 @@ static void close_session(void)
         s_client = NULL;
     }
     if (s_client_lock) xSemaphoreGive(s_client_lock);
+    kbx_tls_preconnect_cancel(); /* an unused pre-connection ends with the turn */
     s_ws_connected = false;
     forget_session();
     memset(s_http_auth, 0, sizeof(s_http_auth));
@@ -2236,7 +2299,11 @@ static void send_pending_mode(void)
     char frame[192];
     xSemaphoreTake(s_client_lock, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool send = s_requested && s_cloud_session && s_media_ready && s_mode_pending &&
+    /* After the server's "listening", not its "verifying": a server that
+     * verifies a wake candidate reads only audio until the provider is
+     * connected and would drop the request, and the uplink holds its audio
+     * while a sent request waits for its receipt. */
+    bool send = s_requested && s_cloud_session && s_turn_listened && s_mode_pending &&
         !s_mode_sent && s_client && s_ws_connected && !s_ws_closed && !s_suspended &&
         s_agent_enabled && !audio_is_muted() && s_session_revision == s_revision;
     uint32_t revision = s_revision;
@@ -2361,7 +2428,10 @@ static bool drain_uplink(void)
         s_ws_closed || s_suspended || !s_agent_enabled || s_session_revision != s_revision ||
         audio_is_muted()) {
         ok = false;
-    } else if (!s_mode_pending && !s_input_final_received && !s_reply_started && !s_reply_done &&
+    /* A sent mode request holds the audio until its receipt; before the
+     * server's "listening" (a wake candidate being verified) it does not. */
+    } else if ((!s_mode_pending || !s_turn_listened) && !s_input_final_received &&
+               !s_reply_started && !s_reply_done &&
                !s_uplink_stopped) {
         xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
         backlog = s_pcm.count;
@@ -2517,6 +2587,10 @@ static void net_ws_task(void *arg)
         s_paired_seen = true;
 
         if (may_open) {
+            /* Modem sleep off from the wake hit, not after the session is
+             * open: the API and WebSocket handshakes and the mint round
+             * trip run in this window. */
+            net_wifi_set_low_latency(true);
             if (open_session() == ESP_OK) {
                 s_active = true;
             } else {
@@ -2722,7 +2796,7 @@ bool net_ws_talk_active(void)
  * change is pending or a finished utterance still waits for media. */
 bool net_ws_talk_connecting(void)
 {
-    return s_requested && ((!s_media_ready && !s_talk_active) || s_mode_pending);
+    return s_requested && !s_talk_active && (!s_media_ready || s_mode_pending);
 }
 
 void net_ws_talk_cancel(void)
@@ -2863,7 +2937,7 @@ bool net_ws_talk_start_for_wakeword(uint32_t mute_epoch, const net_ws_wake_t *wa
     return mute_epoch != 0 && start_talk_request(false, mute_epoch, wake);
 }
 
-/* The kombify Cloud server verifies a wake candidate before it starts the
+/* The Cloud server verifies a wake candidate before it starts the
  * provider (voiceagent wake_verify.go). A bare self-hosted server of an
  * older build does not, so the detector keeps its manifest cutoff there. */
 bool net_ws_wake_verifies(void)
@@ -3037,6 +3111,7 @@ esp_err_t net_ws_init(void)
     if (!s_lock || !s_client_lock || !s_pcm_lock) {
         return ESP_ERR_NO_MEM;
     }
+    esp_websocket_client_kbx_set_tls_parent(ws_tls_parent);
     nvs_load();
     if (s_url[0]) {
         ESP_LOGI(TAG, "server from NVS: %s (token %s)", s_url, s_token[0] ? "set" : "missing");

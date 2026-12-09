@@ -13,8 +13,9 @@
  *                      kind icon, subject, "+N" when several arrived. Shown
  *                      FEED_POPUP_SHOW_MS or until a tap / key / Close; never
  *                      over another sheet or a conversation (it waits).
- * Transient hints (volume, talk refused, child-lock taps) are only state
- * here; ui_scene.c renders them in the scene's own zones.
+ * Transient hints (volume, talk refused, child-lock taps, a wake phrase a
+ * key changed) are only state here; ui_scene.c renders them in the scene's
+ * own zones.
  *
  * Motion: overlay timer 80 ms idle, 30 ms during drag/animation. During a
  * drag the sheet follows the finger 1:1 (s_drag_progress from touch.c);
@@ -61,6 +62,7 @@
 #define VOLHINT_US   1600000
 #define INFO_US      1600000
 #define LOCKHINT_US  1600000
+#define WAKEHINT_US  2000000   /* a key changed the wake phrase (buttons.c) */
 
 /* --- sheet motion: the sheet spans the screen and slides in from above --- */
 #define OPEN_YOFF    0
@@ -88,6 +90,7 @@
 static volatile int64_t s_volhint_until;
 static volatile int64_t s_info_until;
 static volatile int64_t s_lockhint_until;
+static volatile int64_t s_wakehint_until;
 static volatile int     s_lock_remaining;
 static volatile bool    s_panel_open;        /* target state */
 static volatile bool    s_drag_active;       /* finger is dragging */
@@ -1019,6 +1022,7 @@ void ui_overlays_transient(ui_transient_t *out)
     out->lock = now < s_lockhint_until;
     out->lock_remaining = s_lock_remaining;
     out->volume = closed && now < s_volhint_until;
+    out->wake = closed && now < s_wakehint_until;
     out->info = closed && !out->volume && now < s_info_until;
     out->info_id = s_denied_id;
 }
@@ -1041,7 +1045,14 @@ void ui_notify_longpress(void)
 void ui_notify_swipe(int dir)
 {
     (void)dir;   /* touch.c already changed volume; just display it */
+    s_wakehint_until = 0;   /* the latest hint owns the pill */
     s_volhint_until = esp_timer_get_time() + VOLHINT_US;
+}
+
+void ui_notify_wake_phrase(void)
+{
+    s_volhint_until = 0;    /* the latest hint owns the pill */
+    s_wakehint_until = esp_timer_get_time() + WAKEHINT_US;
 }
 
 void ui_notify_settings(bool open)

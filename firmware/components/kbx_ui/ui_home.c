@@ -9,7 +9,8 @@
  * appears, the home layer hides and the full voice scene with the large
  * orb takes over; it returns when the turn ends.
  *
- * Layout on an 8 px grid, above the scene's bottom status zone (y >= 258):
+ * Layout on an 8 px grid, above the scene's bottom status zone (y >= 258,
+ * the state pill, or the active wake phrase while idle: ui_scene.c):
  *   top row    y 8..40     date (left), mute + Wi-Fi + wordmark (right)
  *   clock      y 44..136   solid ink card, HH:MM 96 px SemiBold in paper
  *   climate    y 148..248  two outlined cards (176 x 100, 2 px rule,

@@ -4,7 +4,8 @@
  *
  * The watch design wears the layout of the round boards (the Pixel Watch
  * design language): the Aura Orb is the face, here a big greyed mark on the
- * paper while the box is idle, and the secondary information sits in two
+ * paper while the box is idle (the scene names the active wake phrase under
+ * it, ui_scene.c), and the secondary information sits in two
  * solid ink rims, like the bezel of a watch:
  *
  *   top rim     y 0..48    date (or the conversation word) left, the time

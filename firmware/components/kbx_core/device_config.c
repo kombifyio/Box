@@ -150,6 +150,11 @@ typedef struct {
     bool enabled;
     bool has_phrase;
     char phrase[16];
+    /* wake.sensitivity / wake.adaptive: a document that carries a wake object sets
+     * both (absent = 0 and true, the contract defaults); one without leaves them. */
+    bool has_wake_sens;
+    int sensitivity;
+    bool adaptive;
     /* wake.shortcuts: the whole member, replaced when a document carries it. */
     bool has_shortcuts;
     device_config_wake_shortcut_t shortcuts[DEVICE_CONFIG_SHORTCUT_MAX];
@@ -323,6 +328,8 @@ static const char *parse_desired(const char *json, size_t len, desired_t *d)
         const cJSON *enabled = wake ? cJSON_GetObjectItemCaseSensitive(wake, "enabled") : NULL;
         const cJSON *phrase = wake ? cJSON_GetObjectItemCaseSensitive(wake, "phrase") : NULL;
         const cJSON *shortcuts = wake ? cJSON_GetObjectItemCaseSensitive(wake, "shortcuts") : NULL;
+        const cJSON *wsens = wake ? cJSON_GetObjectItemCaseSensitive(wake, "sensitivity") : NULL;
+        const cJSON *wadapt = wake ? cJSON_GetObjectItemCaseSensitive(wake, "adaptive") : NULL;
         const cJSON *mf = assist ? cJSON_GetObjectItemCaseSensitive(assist, "max_followups") : NULL;
         const cJSON *cv = assist ? cJSON_GetObjectItemCaseSensitive(assist, "conversation") : NULL;
         const cJSON *tm = assist ? cJSON_GetObjectItemCaseSensitive(assist, "turn_max_s") : NULL;
@@ -355,6 +362,11 @@ static const char *parse_desired(const char *json, size_t len, desired_t *d)
         }
         if (enabled && !cJSON_IsBool(enabled)) {
             reason = "wake.enabled";
+        } else if (wsens && (!cJSON_IsNumber(wsens) || wsens->valuedouble < -2.0 || wsens->valuedouble > 2.0 ||
+                             wsens->valuedouble != (double)(int)wsens->valuedouble)) {
+            reason = "wake.sensitivity";
+        } else if (wadapt && !cJSON_IsBool(wadapt)) {
+            reason = "wake.adaptive";
         } else if (mf && (!cJSON_IsNumber(mf) || mf->valuedouble < 0.0 || mf->valuedouble > 3.0 ||
                           mf->valuedouble != (double)(int)mf->valuedouble)) {
             reason = "assist.max_followups";
@@ -417,6 +429,11 @@ static const char *parse_desired(const char *json, size_t len, desired_t *d)
             }
             if (shortcuts) {
                 d->has_shortcuts = true;
+            }
+            if (wake) {
+                d->has_wake_sens = true;
+                d->sensitivity = wsens ? (int)wsens->valuedouble : 0;
+                d->adaptive = wadapt ? cJSON_IsTrue(wadapt) : true;
             }
             if (vo) {
                 d->has_voice = true;
@@ -519,6 +536,10 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
             if (!current || strcmp(current, dp->phrase) != 0) {
                 (void)wakeword_set_phrase_id(dp->phrase);
             }
+        }
+        if (dp->has_wake_sens) {
+            (void)wakeword_set_sensitivity(dp->sensitivity);
+            wakeword_set_adaptive(dp->adaptive);
         }
         if (dp->has_followups && net_ws_max_followups() != dp->max_followups) {
             (void)net_ws_set_max_followups(dp->max_followups);
@@ -791,6 +812,8 @@ size_t device_config_local_json(char *out, size_t capacity)
     wakeword_status_t st;
     wakeword_get_status(&st);
     const char *phrase = wakeword_phrase_id(wakeword_get_phrase());
+    wakeword_sensitivity_t ws;
+    wakeword_get_sensitivity(&ws);
     /* The wakeword shortcuts are account-owned like the firmware policy: the
      * board echoes what the account holds so a write-back never clears them. */
     /* The copy and its JSON are 2 KB: on the heap, since KBX sync body and the
@@ -839,10 +862,11 @@ size_t device_config_local_json(char *out, size_t capacity)
         }
     }
     int n = snprintf(out, capacity,
-                     "{\"schema\":\"" DEVICE_CONFIG_SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\"%s},"
+                     "{\"schema\":\"" DEVICE_CONFIG_SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\",\"sensitivity\":%d,\"adaptive\":%s%s},"
                      "\"assist\":{\"max_followups\":%u,\"sound_cues\":%s,\"sound_cue_style\":\"%s\",\"voice\":\"%s\"},"
                      "\"audio\":{\"volume\":%u},\"locale\":\"%s\"%s%s%s}",
-                     st.enabled ? "true" : "false", phrase ? phrase : "", shortcuts_json,
+                     st.enabled ? "true" : "false", phrase ? phrase : "", ws.sensitivity,
+                     ws.adaptive ? "true" : "false", shortcuts_json,
                      net_ws_max_followups(),
                      audio_cues_enabled() ? "true" : "false", audio_cue_style_id(audio_cue_style()),
                      net_ws_voice_id(net_ws_voice()),
@@ -923,11 +947,17 @@ size_t device_config_reported_body(char *out, size_t capacity)
     wakeword_status_t st;
     wakeword_get_status(&st);
     const char *phrase = wakeword_phrase_id(wakeword_get_phrase());
+    wakeword_sensitivity_t ws;
+    wakeword_get_sensitivity(&ws);
     size_t used = 0;
     int n = snprintf(out, capacity,
-                     "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"phrase\":\"%s\",\"error\":\"%s\",\"phrases\":[",
+                     "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"phrase\":\"%s\",\"error\":\"%s\",\"sensitivity\":%d,\"adaptive\":%s,\"cutoff\":%.3f,\"learned\":%.1f,"
+                     "\"stats\":{\"hits\":%u,\"near_misses\":%u,\"verified\":%u,\"rejected\":%u},\"phrases\":[",
                      st.enabled ? "true" : "false", st.ready ? "true" : "false",
-                     phrase ? phrase : "", esp_err_to_name(st.error));
+                     phrase ? phrase : "", esp_err_to_name(st.error), ws.sensitivity,
+                     ws.adaptive ? "true" : "false", (double)ws.cutoff, (double)ws.learned,
+                     (unsigned)ws.hits, (unsigned)ws.near_misses, (unsigned)ws.verified,
+                     (unsigned)ws.rejected);
     if (n < 0 || (size_t)n >= capacity) goto truncated;
     used = (size_t)n;
     int count = wakeword_phrase_count();
@@ -979,7 +1009,7 @@ size_t device_config_reported_body(char *out, size_t capacity)
     /* The settings this box applies: the dashboard shows exactly these rows. */
     n = snprintf(out + used, capacity - used,
                  "],\"display\":{\"design\":\"%s\",\"designs\":[\"classic\",\"watch\"]},"
-                 "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"wake.shortcuts\","
+                 "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"wake.shortcuts\",\"wake.sensitivity\",\"wake.adaptive\","
                  "\"assist.max_followups\","
                  "\"assist.conversation\",\"assist.turn_max_s\",\"assist.sound_cues\","
                  "\"assist.sound_cue_style\",\"assist.voice\",\"audio.volume\",\"locale\","
@@ -1031,7 +1061,7 @@ void device_config_log_status(void)
     device_config_get_state(&state);
     ESP_LOGI(TAG, "config: schema=" DEVICE_CONFIG_SCHEMA " applied=%lu local_pending=%d",
              (unsigned long)state.applied_revision, (int)state.local_pending);
-    char buf[384];
+    char buf[512];
     if (device_config_local_json(buf, sizeof(buf))) ESP_LOGI(TAG, "config: local %s", buf);
     device_config_firmware_t fw;
     device_config_firmware(&fw);

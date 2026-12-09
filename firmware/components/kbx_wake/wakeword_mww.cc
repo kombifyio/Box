@@ -61,6 +61,7 @@ struct mww {
     int ignore;
     uint8_t last_p;
     uint8_t hit_mean;
+    uint8_t peak_mean;   /* highest window mean since mww_take_peak_mean */
 };
 
 static bool register_ops(tflite::MicroMutableOpResolver<20> &r)
@@ -264,6 +265,8 @@ int mww_feed(mww_t *m, const int16_t *pcm, int samples, bool *hit)
         if (!fresh || m->ignore < 0 || *hit) continue;
         uint32_t sum = 0;
         for (int i = 0; i < m->window; i++) sum += m->probs[i];
+        const uint8_t mean = (uint8_t)(sum / (uint32_t)m->window);
+        if (mean > m->peak_mean) m->peak_mean = mean;
         if (sum > (uint32_t)m->cutoff_u8 * (uint32_t)m->window) {
             *hit = true;
             m->hit_mean = (uint8_t)(sum / (uint32_t)m->window);
@@ -282,6 +285,14 @@ float mww_last_probability(const mww_t *m)
 float mww_hit_mean(const mww_t *m)
 {
     return m ? m->hit_mean / 255.0f : 0.0f;
+}
+
+float mww_take_peak_mean(mww_t *m)
+{
+    if (!m) return 0.0f;
+    const uint8_t peak = m->peak_mean;
+    m->peak_mean = 0;
+    return peak / 255.0f;
 }
 
 size_t mww_arena_size(const mww_t *m)

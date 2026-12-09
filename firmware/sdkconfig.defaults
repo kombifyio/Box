@@ -105,6 +105,12 @@ CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y
 CONFIG_MBEDTLS_ECP_NIST_OPTIM=y
 CONFIG_MBEDTLS_HARDWARE_MPI=y
 CONFIG_MBEDTLS_HARDWARE_SHA=y
+# TLS 1.3 resumption for the voice path (kbx_net/kbx_tls.c): a resumed
+# handshake skips the certificate chain (three P-384 verifications on
+# api.kombify.io), most of the 1.9-3.1 s a full one costs. The API client takes
+# the kbx_tls transport through the custom-transport hook.
+CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS=y
+CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT=y
 
 # Panic post-mortem (dev11): ELF core dump to the coredump partition. The
 # console is USB CDC, so the panic handler's output never reaches a host;

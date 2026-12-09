@@ -11,7 +11,7 @@
  * kept so the server can hear the phrase it must verify.
  *
  * Two-stage wake word: where the session's server verifies a candidate
- * before it connects a provider (net_ws_wake_verifies, the kombify Cloud),
+ * before it connects a provider (net_ws_wake_verifies, the Cloud),
  * the detector runs the phrase's low candidate cutoff from its model
  * manifest and hands the candidate and its pre-roll to the voice client. The
  * server transcribes the phrase, accepts or rejects it, and only an accepted
@@ -51,12 +51,33 @@ typedef struct {
     uint32_t hits;       /* detections since boot */
 } wakeword_status_t;
 
+/* Adaptive sensitivity (speechkit.box_settings.v1 wake.sensitivity / wake.adaptive).
+ * The standalone cutoff is sigmoid(logit(base) - 0.6 * (sensitivity + learned)),
+ * clamped to [0.50, 0.999]; base is the model's trained cutoff, learned the box's
+ * own offset in steps (positive = reacts more easily). A hand-set KBX wake thr
+ * overrides both. */
+typedef struct {
+    int sensitivity;        /* -2 ... 2, 0 = the trained cutoff */
+    bool adaptive;          /* apply the learned offset */
+    float cutoff;           /* the standalone cutoff now (0 = the engine's own, not built yet) */
+    float learned;          /* learned offset in sensitivity steps, one decimal, -1.5 ... 1.5 */
+    uint32_t hits, near_misses, verified, rejected;  /* since boot, refreshed every 10 min */
+} wakeword_sensitivity_t;
+
 esp_err_t wakeword_init(void);
+/* Persisted; applies to the running engine within a frame. */
+esp_err_t wakeword_set_sensitivity(int sensitivity);
+void wakeword_set_adaptive(bool adaptive);
+/* Check-in values; the counters are a copy refreshed at most every 10 minutes
+ * so the reported body does not change at every hit. */
+void wakeword_get_sensitivity(wakeword_sensitivity_t *out);
+/* The server's verdict on the last candidate (wake_verified / wake_rejected). */
+void wakeword_note_verdict(bool verified);
 /* Nonblocking; persistence and model load run on the detector task. */
 esp_err_t wakeword_set_enabled(bool enabled);
 void wakeword_set_test_mode(bool on);
-/* 0 = the phrase default; otherwise 0.50 ... 0.999 (higher = fewer false
- * accepts). Per phrase; microWakeWord quantizes it to the model's uint8 output. */
+/* 0 = no hand-set cutoff (clears the stored one; the sensitivity rules); otherwise
+ * 0.50 ... 0.999 (higher = fewer false accepts). Per phrase and model; microWakeWord quantizes it to the model's uint8 output. */
 esp_err_t wakeword_set_threshold(float threshold);
 void wakeword_get_status(wakeword_status_t *status);
 void wakeword_reset_counters(void);

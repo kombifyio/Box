@@ -31,7 +31,17 @@ the OTA identity. The profiles and their capabilities are declared in
 | Display | ST7305 reflective 400x300, 1 bpp, no backlight; SPI SCLK 11, MOSI 12, CS 40, DC 5, RST 41 (`components/kbx_display/display_rlcd.c`) |
 | Audio | ES7210 + ES8311 as on the 1.85C V2; I2S MCLK 16, BCLK 9, WS 45, DOUT 8, DIN 10, PA 46 (high = on); external 8 Ω speaker on the MX1.25 header |
 | I2C | SDA 13, SCL 14: ES8311 0x18, ES7210 0x40, PCF85063 0x51, SHTC3 0x70 |
-| Buttons (no touch) | KEY GPIO18: tap = talk, hold = mute. BOOT GPIO0: tap = volume, hold = account pairing QR. PWR is hardware-only (load switch, no GPIO, no keep-alive pin) |
+| Buttons (no touch) | KEY GPIO18: tap = talk, hold = mute. BOOT GPIO0: tap = volume, double-tap = next wake phrase (after the last one the first again; a wake word switched off turns on), hold = account pairing QR. PWR is hardware-only (load switch, no GPIO, no keep-alive pin) |
+
+The button map lives in `components/kbx_ui/buttons.c`. A lone BOOT tap steps
+the volume once no second press followed within 350 ms; while the volume pill
+shows, further taps step at once and never count as a double-tap. A wake
+phrase chosen on the device is saved and synced to the account like the Quick
+Settings choice of the touch board, so the Studio voice settings show it too.
+Without touch there are no Quick Settings, so the idle screen names the active
+wake phrase in one line (`Wake word "Hey Kubi"`, no line while it is off): below
+the room display in the classic design, under the mark in the watch design.
+After a double-tap the pill names the new phrase for 2 s.
 
 The display renders the UI 2 theme in RGB565 and converts it to 1 bit:
 inverted luminance (dark ground = paper) with a narrow Bayer band, so text

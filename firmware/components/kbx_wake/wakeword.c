@@ -82,9 +82,9 @@ static const mww_src_t k_mww[] = {
 
 /* Offered phrases (the released set). Only these models are packed into
  * the image (main/CMakeLists.txt) and only the selected one is built.
- * Index 0 is the default. Thresholds are kept per phrase; "Hi ESP" keeps
- * the dev8 key so its tuning survives. NVS stores the index: append new
- * phrases, never reorder.
+ * Index 0 is the default. A hand-set threshold and the learned offset are kept
+ * per phrase and bound to its model (tag_key: phrase index plus the model tag).
+ * NVS stores the index: append new phrases, never reorder.
  *
  * engine: every phrase names the detector that runs it; both kinds share
  * engine_t, the observer feed, the start gates, heap floors and crash guard. */
@@ -97,20 +97,21 @@ typedef struct {
     const char *phrase;   /* shown in Quick Settings and logs */
     wake_engine_t engine;
     const char *model;    /* esp-sr model directory name, or the .tflite name */
-    const char *thr_key;  /* NVS key, at most 15 characters */
+    const char *tag;      /* model tag in the NVS keys: mww = first 6 hex digits of the pinned
+                           * SHA-256 (kbx_mww_manifest.h), ESP-SR = the esp-sr pack */
     float default_thr;    /* 0 = the model's own threshold; mww: manifest cutoff */
     float candidate;      /* stage-one cutoff where the server verifies (0 = none) */
     int8_t mww;           /* index into k_mww, -1 for ESP-SR */
     bool male_voice;      /* assist.voice auto: reply with a male voice */
 } phrase_t;
 static const phrase_t k_phrases[] = {
-    { "hiesp",    "Hi ESP",   WAKE_ENGINE_ESPSR, "wn9_hiesp",        "thr_v2",       0.0f, 0.0f, -1, false },
+    { "hiesp",    "Hi ESP",   WAKE_ENGINE_ESPSR, "wn9_hiesp",        "sr",          0.0f, 0.0f, -1, false },
     /* Espressif's TTS-trained WakeNet9 models; qualify each on the device. */
     /* Jarvis: the model's 0.627 gave no hits on the device; 0.50 does
      * (dev14 on-device test, 2026-10-20). */
-    { "jarvis",   "Jarvis",   WAKE_ENGINE_ESPSR, "wn9_jarvis_tts",   "thr_jarvis",   0.50f, 0.0f, -1, true },
-    { "computer", "Computer", WAKE_ENGINE_ESPSR, "wn9_computer_tts",  "thr_computer", 0.0f, 0.0f, -1, true },
-    { "mycroft",  "Mycroft",  WAKE_ENGINE_ESPSR, "wn9_mycroft_tts",  "thr_mycroft",  0.0f, 0.0f, -1, true },
+    { "jarvis",   "Jarvis",   WAKE_ENGINE_ESPSR, "wn9_jarvis_tts",   "sr",          0.50f, 0.0f, -1, true },
+    { "computer", "Computer", WAKE_ENGINE_ESPSR, "wn9_computer_tts",  "sr",         0.0f, 0.0f, -1, true },
+    { "mycroft",  "Mycroft",  WAKE_ENGINE_ESPSR, "wn9_mycroft_tts",  "sr",         0.0f, 0.0f, -1, true },
     /* dev20: microWakeWord. Cutoffs are the manifests' probability_cutoff
      * (kbx_mww_manifest.h): for the own models the lowest cutoff whose
      * validation false accepts stay under the target (training evaluation,
@@ -119,10 +120,10 @@ static const phrase_t k_phrases[] = {
      * the phrase before it connects a provider (two-stage wake word, S5).
      * Hey Jarvis has no evaluation of its own; it takes the C6's 0.50, the
      * value the lab C6 has run since round 3. */
-    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     "thr_kombify",    KBX_MWW_KOMBIFY_CUTOFF,     0.50f, 0, false },
-    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", "thr_heykombify", KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.50f, 1, false },
-    { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    "thr_heykubi",    KBX_MWW_HEY_KUBI_CUTOFF,    0.50f, 2, false },
-    { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  "thr_heyjarvis",  KBX_MWW_HEY_JARVIS_CUTOFF,  0.50f, 3, true },
+    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     KBX_MWW_KOMBIFY_TAG, KBX_MWW_KOMBIFY_CUTOFF,     0.50f, 0, false },
+    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", KBX_MWW_HEY_KOMBIFY_TAG, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.50f, 1, false },
+    { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    KBX_MWW_HEY_KUBI_TAG, KBX_MWW_HEY_KUBI_CUTOFF,    0.50f, 2, false },
+    { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  KBX_MWW_HEY_JARVIS_TAG,KBX_MWW_HEY_JARVIS_CUTOFF,  0.50f, 3, true },
 };
 #define PHRASE_COUNT ((int)(sizeof(k_phrases) / sizeof(k_phrases[0])))
 #define NVS_KEY_PHRASE     "phrase_v1"
@@ -190,7 +191,7 @@ static volatile bool s_ready;
 static volatile bool s_listening;
 static volatile bool s_test;
 static volatile esp_err_t s_error;
-static volatile float s_threshold;      /* 0 = model default */
+static volatile float s_threshold;      /* hand-set cutoff (KBX wake thr), 0 = none */
 static volatile int8_t s_store_on = -1; /* -1 none, else persist on=0/1 on the task */
 static volatile bool s_store_thr;
 static volatile int s_phrase;           /* index into k_phrases */
@@ -257,6 +258,39 @@ static uint32_t s_engine_cost[2];      /* measured, per wake_engine_t, persisted
 static int16_t *s_preroll;
 static size_t s_preroll_n;
 static float s_applied_cutoff;
+
+/* Adaptive sensitivity (speechkit.box_settings.v1 wake.sensitivity, wake.adaptive).
+ * The standalone cutoff is sigmoid(logit(base) - SENS_STEP * sensitivity - ease),
+ * clamped to [CUTOFF_MIN, CUTOFF_MAX]. base is the manifest cutoff (mww) or the
+ * phrase/model default (ESP-SR); ease is the learned offset in logit units,
+ * positive = the box reacts more easily, bound to +-EASE_MAX, kept per phrase and
+ * model. A hand-set threshold overrides all of it. */
+#define SENS_MIN         (-2)
+#define SENS_MAX         2
+#define SENS_STEP        0.6f    /* logit units per sensitivity step */
+#define EASE_MAX         0.9f    /* 1.5 steps */
+#define EASE_LEARN_STEP  0.15f   /* one learning signal */
+#define CUTOFF_MIN       0.50f
+#define CUTOFF_MAX       0.999f
+#define NEAR_BAND        1.0f    /* near miss: window mean reached logit(cutoff) - 1.0 */
+#define NEAR_REPEAT_US   (8LL * 1000 * 1000)  /* a hit this soon after a near miss = repeated phrase */
+#define LEARN_SAVE_US    (10LL * 60 * 1000 * 1000)  /* NVS: at most one write per 10 minutes */
+#define NVS_KEY_SENS     "wsens_v1"   /* sensitivity + 2 */
+#define NVS_KEY_ADAPT    "wadapt_v1"
+static volatile int8_t s_sens;
+static volatile bool s_adaptive = true;
+static volatile float s_ease;            /* learned, logit units, current phrase */
+static volatile bool s_ease_dirty;       /* learned changed, not yet in NVS */
+static int64_t s_ease_saved_us = -LEARN_SAVE_US;
+/* Stage-two verdict bookkeeping: the last candidate's score and the standalone
+ * cutoff at that hit; the server's verdict arrives later (net_ws). */
+static volatile bool s_verdict_open;
+static volatile float s_verdict_score, s_verdict_cutoff;
+static volatile uint32_t s_stat_hits, s_stat_near, s_stat_verified, s_stat_rejected;
+/* Check-in copy of the counters: refreshed at most every 10 minutes so the
+ * reported body does not change (and trigger a check-in) at every hit. */
+static wakeword_sensitivity_t s_report;
+static int64_t s_report_us;
 static int64_t s_cand_window_us;
 static uint32_t s_cand_count;
 static volatile uint32_t s_candidates;
@@ -274,25 +308,67 @@ static void nvs_put_u8(const char *key, uint8_t value)
     nvs_close(h);
 }
 
+/* Model-bound NVS keys: "<kind><phrase index>_<model tag>", at most 15 characters
+ * ("th7_21a797"). A retrained model has another tag and starts from its own cutoff. */
+static void tag_key(char *key, size_t size, const char *kind, int phrase)
+{
+    snprintf(key, size, "%s%d_%s", kind, phrase, k_phrases[phrase].tag);
+}
+
+/* 0 (the key is cleared) = no hand-set cutoff. */
 static void persist_threshold(void)
 {
+    char key[16];
+    tag_key(key, sizeof(key), "th", s_phrase);
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_u16(h, k_phrases[s_phrase].thr_key, (uint16_t)(s_threshold * 1000.0f + 0.5f));
+    if (s_threshold > 0.0f) nvs_set_u16(h, key, (uint16_t)(s_threshold * 1000.0f + 0.5f));
+    else nvs_erase_key(h, key);
     nvs_commit(h);
     nvs_close(h);
 }
 
 static float load_threshold(int phrase)
 {
+    char key[16];
+    tag_key(key, sizeof(key), "th", phrase);
     nvs_handle_t h;
     uint16_t thr = 0;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
-        (void)nvs_get_u16(h, k_phrases[phrase].thr_key, &thr);
+        (void)nvs_get_u16(h, key, &thr);
         nvs_close(h);
     }
-    return (thr >= 500 && thr <= 999) ? thr / 1000.0f : k_phrases[phrase].default_thr;
+    return (thr >= 500 && thr <= 999) ? thr / 1000.0f : 0.0f;
 }
+
+/* The learned offset in thousandths of a logit unit. */
+static float load_ease(int phrase)
+{
+    char key[16];
+    tag_key(key, sizeof(key), "ln", phrase);
+    nvs_handle_t h;
+    int16_t v = 0;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        (void)nvs_get_i16(h, key, &v);
+        nvs_close(h);
+    }
+    float ease = v / 1000.0f;
+    return ease > EASE_MAX ? EASE_MAX : ease < -EASE_MAX ? -EASE_MAX : ease;
+}
+
+static void persist_ease(void)
+{
+    char key[16];
+    tag_key(key, sizeof(key), "ln", s_phrase);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i16(h, key, (int16_t)lroundf(s_ease * 1000.0f));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static float logit_f(float p) { return logf(p / (1.0f - p)); }
+static float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 static uint8_t frame_peak_neg_db(const int16_t *pcm, int n)
 {
@@ -321,6 +397,12 @@ static bool may_observe(void)
     if (audio_is_muted() || net_ws_talk_active() ||
         (!duplex && (audio_is_speaking() || !audio_play_agent_idle()))) {
         return false;
+    }
+    /* The reply is the barge-in window: the session is busy, so
+     * net_ws_ready_for_talk() refuses, but a hit here stops the reply and
+     * takes the next turn (net_ws_talk_barge_in). */
+    if (duplex && (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active())) {
+        return true;
     }
     /* Test mode measures the detector alone, also offline. */
     return s_test || net_ws_ready_for_talk();
@@ -414,10 +496,95 @@ static const char *engine_name(wake_engine_t engine)
     return engine == WAKE_ENGINE_MWW ? "mww" : "esp-sr";
 }
 
-/* The threshold the running engine uses: the stored one, else the model's. */
-static float effective_threshold(void)
+/* The phrase's own cutoff: the manifest's (mww) or the phrase default / the
+ * model's own (ESP-SR; 0 until the engine has read it). */
+static float base_cutoff(void)
 {
-    return s_threshold > 0.0f ? s_threshold : s_model_threshold;
+    const float def = k_phrases[s_phrase].default_thr;
+    return def > 0.0f ? def : s_model_threshold;
+}
+
+/* The standalone cutoff (no server verdict): a hand-set threshold, else the
+ * base shifted by the account's sensitivity and the learned offset. 0 = the
+ * engine's own (ESP-SR before it is built). */
+static float standalone_cutoff(void)
+{
+    if (s_threshold > 0.0f) return s_threshold;
+    const float base = base_cutoff();
+    const int sens = s_sens;
+    const float ease = s_adaptive ? s_ease : 0.0f;
+    if (base <= 0.0f || (sens == 0 && ease == 0.0f)) return base;
+    float c = sigmoid_f(logit_f(base) - SENS_STEP * (float)sens - ease);
+    return c < CUTOFF_MIN ? CUTOFF_MIN : c > CUTOFF_MAX ? CUTOFF_MAX : c;
+}
+
+/* One learning step on the offset (positive = react more easily). Only when the
+ * account lets the box adapt and no hand-set threshold rules. */
+static void learn(float delta)
+{
+    if (!s_adaptive || s_threshold > 0.0f) return;
+    float e = s_ease + delta;
+    e = e > EASE_MAX ? EASE_MAX : e < -EASE_MAX ? -EASE_MAX : e;
+    if (e == s_ease) return;
+    s_ease = e;
+    s_ease_dirty = true;
+    ESP_LOGI(TAG, "wake: learned offset %+.2f steps (%s)", (double)(e / SENS_STEP),
+             delta > 0.0f ? "reacts more easily" : "reacts less easily");
+}
+
+/* The learned offset reaches NVS at most every LEARN_SAVE_US (flash wear). Runs on
+ * the detector task; a reboot loses at most the last ten minutes of learning. */
+static void learn_persist(void)
+{
+    if (!s_ease_dirty) return;
+    const int64_t now = esp_timer_get_time();
+    if (now - s_ease_saved_us < LEARN_SAVE_US) return;
+    s_ease_dirty = false;
+    s_ease_saved_us = now;
+    persist_ease();
+}
+
+/* The server's verdict on the last candidate (net_ws: wake_verified or
+ * wake_rejected). A phrase the standalone cutoff would have missed that the
+ * server confirmed means: react more easily. A candidate the standalone cutoff
+ * would have accepted that the server rejected (a false accept) means: less. */
+void wakeword_note_verdict(bool verified)
+{
+    if (!s_verdict_open) return;
+    s_verdict_open = false;
+    const float score = s_verdict_score, cutoff = s_verdict_cutoff;
+    if (verified) {
+        ++s_stat_verified;
+        if (score < cutoff) learn(EASE_LEARN_STEP);
+    } else {
+        ++s_stat_rejected;
+        if (score >= cutoff) learn(-EASE_LEARN_STEP);
+    }
+}
+
+/* Standalone near miss: the window mean climbed into the near band and fell
+ * back without a hit (its rising edge before a hit is not one). A hit within
+ * NEAR_REPEAT_US of that means the person had to repeat the phrase. */
+static bool s_near_open;
+static int64_t s_near_at_us;
+
+static void track_near_miss(engine_t *e, bool hit, bool candidate, int64_t now)
+{
+    if (!e->mww) return;
+    const float peak = mww_take_peak_mean(e->mww);
+    const float cutoff = standalone_cutoff();
+    if (hit || candidate || cutoff <= 0.0f || cutoff >= 1.0f) {
+        s_near_open = false;
+        return;
+    }
+    const float band = sigmoid_f(logit_f(cutoff) - NEAR_BAND);
+    if (peak >= band) {
+        s_near_open = true;
+    } else if (s_near_open && peak > 0.0f) {
+        s_near_open = false;
+        s_near_at_us = now;
+        ++s_stat_near;
+    }
 }
 
 /* Two-stage wake word, stage one: the phrase's low candidate cutoff counts
@@ -438,16 +605,26 @@ static bool candidate_mode(void)
 /* The cutoff the detector should run now. */
 static float cutoff_now(void)
 {
-    return candidate_mode() ? k_phrases[s_phrase].candidate : effective_threshold();
+    return candidate_mode() ? k_phrases[s_phrase].candidate : standalone_cutoff();
 }
 
 /* Follow a changed server state or phrase in the running engine. Called from
  * the detector loop; a no-op while the value is unchanged. */
 static void apply_cutoff(engine_t *e)
 {
+    if (e->model) {
+        /* ESP-SR: the standalone cutoff only (no candidate stage). */
+        const float cutoff = standalone_cutoff();
+        if (s_applied_cutoff == cutoff) return;
+        s_applied_cutoff = cutoff;
+        if (cutoff > 0.0f) e->wn->set_det_threshold(e->model, cutoff, 1);
+        else e->wn->reset_det_threshold(e->model);
+        ESP_LOGI(TAG, "wake: \"%s\" cutoff %.3f", k_phrases[s_phrase].phrase, (double)cutoff);
+        return;
+    }
     if (!e->mww) return;
     const bool candidate = candidate_mode();
-    const float cutoff = candidate ? k_phrases[s_phrase].candidate : effective_threshold();
+    const float cutoff = candidate ? k_phrases[s_phrase].candidate : standalone_cutoff();
     if (s_applied_cutoff == cutoff) return;
     s_applied_cutoff = cutoff;
     mww_set_cutoff(e->mww, cutoff);
@@ -550,7 +727,10 @@ static esp_err_t engine_create(engine_t *e)
         goto out;
     }
     s_model_threshold = e->wn->get_det_threshold(e->model, 1);
-    if (s_threshold > 0.0f) e->wn->set_det_threshold(e->model, s_threshold, 1);
+    {
+        const float cutoff = standalone_cutoff();
+        if (cutoff > 0.0f && cutoff != s_model_threshold) e->wn->set_det_threshold(e->model, cutoff, 1);
+    }
     s_chunk_samples = e->wn->get_samp_chunksize(e->model);
     rate = e->wn->get_samp_rate(e->model);
     if (rate != 16000 || s_chunk_samples <= 0 || s_chunk_samples > 4096) {
@@ -590,12 +770,12 @@ out:
                  "threshold=%.3f (model %.3f) heap internal=-%u B (free %u) psram=-%u B (free %u)",
                  ph->phrase, ph->model, (unsigned)(k_mww[ph->mww].end - k_mww[ph->mww].start),
                  (unsigned)mww_arena_size(e->mww), (unsigned)mww_arena_used(e->mww),
-                 (int)k_mww[ph->mww].window, effective_threshold(), s_model_threshold,
+                 (int)k_mww[ph->mww].window, standalone_cutoff(), s_model_threshold,
                  (unsigned)s_internal_cost, (unsigned)int1, (unsigned)s_psram_cost, (unsigned)ps1);
     } else {
         ESP_LOGI(TAG, "\"%s\" ready: %s chunk=%d samples threshold=%.3f (model %.3f) "
                  "heap internal=-%u B (free %u) psram=-%u B (free %u)",
-                 ph->phrase, s_name, s_chunk_samples, effective_threshold(), s_model_threshold,
+                 ph->phrase, s_name, s_chunk_samples, standalone_cutoff(), s_model_threshold,
                  (unsigned)s_internal_cost, (unsigned)int1, (unsigned)s_psram_cost, (unsigned)ps1);
     }
     s_trace = 12;
@@ -632,7 +812,7 @@ static void log_summary(void)
              hours > 0.0 ? s_hits / hours : 0.0,
              chunks ? (unsigned)(s_detect_us_sum / chunks) : 0u, (unsigned)s_detect_us_max,
              obs ? 100.0 * (double)s_detect_us_sum / (double)obs : 0.0,
-             effective_threshold(), (unsigned)s_resets, (unsigned)s_resets_lost, s_lost_reason,
+             standalone_cutoff(), (unsigned)s_resets, (unsigned)s_resets_lost, s_lost_reason,
              (int)(s_lost_at_us / 1000000),
              (unsigned)(s_gap_max_us / 1000), (unsigned)(s_first_detect_us / 1000),
              (unsigned)s_internal_cost, (unsigned)s_psram_cost);
@@ -645,6 +825,12 @@ static void log_summary(void)
              s_task ? (unsigned)uxTaskGetStackHighWaterMark(s_task) : 0u,
              fw_ota_reset_reason_name(), s_held ? " held=" : "", s_held ? s_held : "",
              esp_err_to_name(s_error));
+    ESP_LOGI(TAG, "wake: sensitivity=%d adaptive=%d learned=%+.2f steps cutoff=%.3f (base %.3f%s) "
+             "stats hits=%u near_misses=%u verified=%u rejected=%u",
+             (int)s_sens, (int)s_adaptive, (double)(s_ease / SENS_STEP), (double)standalone_cutoff(),
+             (double)base_cutoff(), s_threshold > 0.0f ? ", hand-set thr overrides" : "",
+             (unsigned)s_stat_hits, (unsigned)s_stat_near, (unsigned)s_stat_verified,
+             (unsigned)s_stat_rejected);
     ESP_LOGI(TAG, "wake: two-stage: server verifies=%d candidate cutoff=%.3f "
              "candidates this hour=%u total=%u preroll=%u ms",
              (int)net_ws_wake_verifies(), (double)k_phrases[s_phrase].candidate,
@@ -704,6 +890,9 @@ static void detector_task(void *arg)
             }
             s_phrase = pending;
             s_threshold = load_threshold(pending);
+            s_ease = load_ease(pending);
+            s_ease_dirty = false;
+            s_verdict_open = false;
             s_internal_cost = 0;   /* re-measured for this model */
             s_retry_at_us = 0;
             nvs_put_u8(NVS_KEY_PHRASE, (uint8_t)pending);
@@ -714,11 +903,7 @@ static void detector_task(void *arg)
         if (s_store_thr) {
             s_store_thr = false;
             persist_threshold();
-            if (e.model && s_ready) {
-                if (s_threshold > 0.0f) e.wn->set_det_threshold(e.model, s_threshold, 1);
-                else e.wn->reset_det_threshold(e.model);
-            }
-            if (e.mww && s_ready) apply_cutoff(&e);
+            if ((e.model || e.mww) && s_ready) apply_cutoff(&e);
         }
         if (s_enabled && !engine_built(&e)) {
             const char *wait = esp_timer_get_time() < s_retry_at_us ? s_wait : start_gate();
@@ -848,7 +1033,8 @@ static void detector_task(void *arg)
         /* Follow a changed server or phrase in the running engine, then keep
          * the pre-roll for a candidate (before detection, so the frame that
          * fires is in it). */
-        if (e.mww) apply_cutoff(&e);
+        if (e.mww || e.model) apply_cutoff(&e);
+        learn_persist();
         preroll_push(frame.samples);
 
         if (e.reset_pending) {
@@ -931,14 +1117,22 @@ static void detector_task(void *arg)
             }
         }
         memset(frame.samples, 0, sizeof(frame.samples));
+        track_near_miss(&e, hit, candidate_mode(), esp_timer_get_time());
         if (!hit) continue;
 
         ++s_hits;
+        ++s_stat_hits;
         int level = recent_peak_dbfs();
         float mean = e.mww ? mww_hit_mean(e.mww) : 0.0f;
-        /* Two-stage wake word: at the candidate cutoff this hit only nominates
-         * the phrase; the server decides. The pre-roll goes with it. */
-        const bool candidate = candidate_mode();
+        /* Two-stage wake word: below the phrase's own cutoff this hit only
+         * nominates the phrase; the server decides, and the pre-roll goes
+         * with it. A hit that reaches the manifest cutoff (and the account's
+         * standalone cutoff) is decided here: it starts a plain turn, so the
+         * provider connects without the server's verification window. The
+         * learned offset never lowers that bar, so a hit it eased in is
+         * still verified and keeps teaching in both directions. */
+        const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
+        const bool candidate = candidate_mode() && !(e.mww && local_bar > 0.0f && mean >= local_bar);
         net_ws_wake_t wake = {
             .phrase = k_phrases[s_phrase].id,
             .score = candidate ? mean : 0.0f,
@@ -947,18 +1141,34 @@ static void detector_task(void *arg)
         };
         bool started = false;
         bool barge = false;
+        if (e.mww && !candidate) {
+            const int64_t t = esp_timer_get_time();
+            if (s_near_at_us && t - s_near_at_us <= NEAR_REPEAT_US) learn(EASE_LEARN_STEP);
+            s_near_at_us = 0;
+        }
         if (!s_test && audio_observer_epoch_current(frame.mute_epoch)) {
             /* Barge-in: a hit while the reply plays stops it and listens. */
             barge = audio_aec_active() &&
                 (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active());
             /* Only a candidate is announced as one: a hit at the manifest
-             * cutoff is a turn already, not a phrase for the server to check. */
+             * cutoff is a turn already, not a phrase for the server to check.
+             * During a reply only such a confident hit barges in: a mere
+             * candidate there is most likely the reply saying the phrase, and
+             * the reply would be gone before the server could reject it. */
             const net_ws_wake_t *cand = candidate ? &wake : NULL;
-            started = barge ? net_ws_talk_barge_in(frame.mute_epoch, cand)
-                            : net_ws_talk_start_for_wakeword(frame.mute_epoch, cand);
+            if (barge && candidate) {
+                ESP_LOGI(TAG, "wake: candidate %.3f during the reply ignored (barge-in needs %.3f)",
+                         (double)mean, (double)local_bar);
+            } else {
+                started = barge ? net_ws_talk_barge_in(frame.mute_epoch, cand)
+                                : net_ws_talk_start_for_wakeword(frame.mute_epoch, cand);
+            }
             if (started) {
                 ++s_hits_started;
                 if (candidate) {
+                    s_verdict_score = mean;
+                    s_verdict_cutoff = standalone_cutoff();
+                    s_verdict_open = true;
                     ++s_cand_count;
                     ++s_candidates;
                 }
@@ -1023,10 +1233,14 @@ esp_err_t wakeword_init(void)
         for (int k = 0; k < 2; k++) (void)nvs_get_u32(h, k_cost_keys[k], &s_engine_cost[k]);
         uint8_t gain = MWW_GAIN_DEFAULT;
         if (nvs_get_u8(h, NVS_KEY_MWW_GAIN, &gain) == ESP_OK && gain >= 1 && gain <= 16) s_mww_gain = gain;
+        uint8_t sens = 2, adapt = 1;
+        if (nvs_get_u8(h, NVS_KEY_SENS, &sens) == ESP_OK && sens <= SENS_MAX - SENS_MIN) s_sens = (int8_t)((int)sens + SENS_MIN);
+        if (nvs_get_u8(h, NVS_KEY_ADAPT, &adapt) == ESP_OK) s_adaptive = adapt != 0;
         nvs_close(h);
     }
     s_phrase = phrase < PHRASE_COUNT ? phrase : 0;
     s_threshold = load_threshold(s_phrase);
+    s_ease = load_ease(s_phrase);
     memset(s_level_db, 99, sizeof(s_level_db));
     if (arm) {
         /* The engine was started and the box went down within 60 s.
@@ -1092,8 +1306,9 @@ esp_err_t wakeword_set_threshold(float threshold)
 {
     /* Up to 0.999: microWakeWord cutoffs sit at 0.97 ... 0.998. */
     if (threshold != 0.0f && (threshold < 0.5f || threshold > 0.999f)) return ESP_ERR_INVALID_ARG;
-    /* 0 = the phrase's default (which may be the model's own threshold). */
-    s_threshold = threshold > 0.0f ? threshold : k_phrases[s_phrase].default_thr;
+    /* 0 = no hand-set cutoff: the sensitivity and the learned offset rule again
+     * (the key is cleared, not set to the default). */
+    s_threshold = threshold;
     if (!s_task) {
         persist_threshold();
         return ESP_OK;
@@ -1101,6 +1316,43 @@ esp_err_t wakeword_set_threshold(float threshold)
     s_store_thr = true;
     xTaskNotifyGive(s_task);
     return ESP_OK;
+}
+
+esp_err_t wakeword_set_sensitivity(int sensitivity)
+{
+    if (sensitivity < SENS_MIN || sensitivity > SENS_MAX) return ESP_ERR_INVALID_ARG;
+    if (sensitivity == s_sens) return ESP_OK;
+    s_sens = (int8_t)sensitivity;
+    nvs_put_u8(NVS_KEY_SENS, (uint8_t)(sensitivity - SENS_MIN));
+    ESP_LOGI(TAG, "wake: sensitivity %+d, standalone cutoff %.3f", sensitivity, (double)standalone_cutoff());
+    return ESP_OK;
+}
+
+void wakeword_set_adaptive(bool adaptive)
+{
+    if (adaptive == s_adaptive) return;
+    s_adaptive = adaptive;
+    nvs_put_u8(NVS_KEY_ADAPT, adaptive ? 1 : 0);
+    ESP_LOGI(TAG, "wake: adaptive %s (the learned offset is %s)", adaptive ? "on" : "off",
+             adaptive ? "applied" : "kept, not applied");
+}
+
+void wakeword_get_sensitivity(wakeword_sensitivity_t *out)
+{
+    if (!out) return;
+    const int64_t now = esp_timer_get_time();
+    if (!s_report_us || now - s_report_us >= LEARN_SAVE_US) {
+        s_report_us = now ? now : 1;
+        s_report.hits = s_stat_hits;
+        s_report.near_misses = s_stat_near;
+        s_report.verified = s_stat_verified;
+        s_report.rejected = s_stat_rejected;
+    }
+    *out = s_report;
+    out->sensitivity = s_sens;
+    out->adaptive = s_adaptive;
+    out->cutoff = standalone_cutoff();
+    out->learned = roundf(s_ease / SENS_STEP * 10.0f) / 10.0f;
 }
 
 void wakeword_get_status(wakeword_status_t *st)
@@ -1160,6 +1412,9 @@ esp_err_t wakeword_set_phrase(int index)
         /* Engine not built yet: switch directly, it starts with this model. */
         s_phrase = index;
         s_threshold = load_threshold(index);
+        s_ease = load_ease(index);
+        s_ease_dirty = false;
+        s_verdict_open = false;
         s_internal_cost = 0;
         nvs_put_u8(NVS_KEY_PHRASE, (uint8_t)index);
         ESP_LOGI(TAG, "wake: phrase \"%s\" (%s %s)", k_phrases[index].phrase,

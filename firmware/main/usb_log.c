@@ -265,7 +265,7 @@ static bool usb_log_handle_config_command(const char *line)
     return true;
 }
 
-/* KBX wake on|off|? | wake test on|off | wake thr <0.50-0.999|0> | wake reset
+/* KBX wake on|off|? | wake test on|off | wake thr <0.50-0.999|0> | wake sens <-2..2> | wake reset
  * Local wake word (ESP-SR or microWakeWord phrase) and its on-device
  * qualification counters. */
 static bool usb_log_handle_wake_command(const char *line)
@@ -367,6 +367,17 @@ static bool usb_log_handle_wake_command(const char *line)
             ESP_LOGI("kbx_wake", "threshold %s", v > 0.0f ? "set" : "reset to the phrase default");
         } else {
             ESP_LOGW("kbx_wake", "need KBX wake thr <0.50-0.999> (0 = phrase default)");
+        }
+    } else if (usb_log_line_command_is(line, "wake sens")) {
+        /* KBX wake sens <-2..2>: sensitivity (wake.sensitivity), + reacts more
+         * easily, - less easily, 0 the trained cutoff. Marks a local change. */
+        const char *p = strstr(line, "sens");
+        char *end = NULL;
+        long v = p ? strtol(p + 4, &end, 10) : 99;
+        if (!p || end == p + 4 || wakeword_set_sensitivity((int)v) != ESP_OK) {
+            ESP_LOGW("kbx_wake", "need KBX wake sens <-2..2> (0 = the trained cutoff)");
+        } else {
+            device_config_note_local_change();
         }
     } else if (usb_log_line_command_is(line, "wake gain")) {
         /* KBX wake gain <1-16|0>: microWakeWord input gain (0 = default x1). */

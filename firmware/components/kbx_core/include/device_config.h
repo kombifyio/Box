@@ -14,6 +14,14 @@
  *   - wake.enabled (bool) and wake.phrase (an id this firmware offers, see
  *     KBX wake phrase ?) are optional; an absent field leaves the device
  *     value unchanged.
+ *   - wake.sensitivity (integer -2 ... 2) and wake.adaptive (bool): a document with a
+ *     wake object sets both, an absent one meaning 0 and true; a document without
+ *     a wake object leaves them. 0 is the model's trained cutoff, +1/+2 react more
+ *     easily, -1/-2 less easily; adaptive lets the box add the offset it learned for
+ *     its microphone (cutoff = sigmoid(logit(base) - 0.6 * (sensitivity + learned)),
+ *     clamped to [0.50, 0.999]). The reported wake object carries sensitivity,
+ *     adaptive, cutoff, learned (steps) and stats (hits, near_misses, verified,
+ *     rejected since boot); supports lists wake.sensitivity and wake.adaptive.
  *   - assist.max_followups (integer 0-3, optional): follow-up stages after
  *     a reply that expects an answer (KBX assist followups).
  *   - assist.conversation (bool, optional, default on) and assist.turn_max_s

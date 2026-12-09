@@ -123,7 +123,7 @@ typedef struct {
 
 bool net_ws_talk_start_for_wakeword(uint32_t mute_epoch, const net_ws_wake_t *wake);
 /* True when the session's server verifies wake candidates before it starts
- * the provider (kombify Cloud; a bare self-hosted server may not). */
+ * the provider (Cloud; a bare self-hosted server may not). */
 bool net_ws_wake_verifies(void);
 /* Wake word during a reply (full duplex): stop playback and the request,
  * then start a new listening turn; waits up to 2 s for the teardown. */

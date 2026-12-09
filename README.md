@@ -2,7 +2,7 @@
 
 Open-source firmware for the kombify Box voice satellites: small ESP32 boards
 with a microphone, a speaker and a display that wake on a wake word or a tap and
-stream one bounded voice conversation to a kombify voice server, either kombify
+stream one bounded voice conversation to a kombify voice server, either
 Cloud or your own [SpeechKit](https://github.com/kombifyio/SpeechKit) server.
 Speech recognition and the agent run on the server; the device runs the wake
 word and the stop word on board and holds no provider keys.

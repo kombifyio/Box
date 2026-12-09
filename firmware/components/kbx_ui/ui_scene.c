@@ -58,6 +58,19 @@
 #else
 #define UI_HAS_TOUCH 0
 #endif
+/* Without touch there are no Quick Settings to read the wake phrase from: the
+ * idle scene names it in one quiet line, and the pill names the new one for a
+ * moment after the BOOT double-tap changed it (buttons.c). Touch boards keep
+ * their look. */
+#define UI_WAKE_LINE (!UI_HAS_TOUCH)
+#if UI_WAKE_LINE
+#include "wakeword.h"
+/* Watch design on the wide panel: the line sits in the paper gap between the
+ * idle mark (124 px rosette centred on the stage at y 150, ends at y 212) and
+ * the bottom rim (from y 252). The classic design centres it on the bottom
+ * zone (profile pill_cy), below the room display. */
+#define WAKE_LINE_WATCH_CY  232
+#endif
 #if CONFIG_KBX_DISPLAY_SHAPE_WIDE
 /* Wide RLCD voice scene: a small orb top left, dimmed
  * behind the reply overlay, and the one current sentence (the user's or the
@@ -119,6 +132,9 @@ static lv_obj_t *s_caption;
 static lv_obj_t *s_hint;
 static kbx_pill_t s_pill;
 static lv_obj_t *s_err_line, *s_err_btn, *s_err_btn_lbl;
+#if UI_WAKE_LINE
+static lv_obj_t *s_wake;                   /* idle line: the active wake phrase */
+#endif
 
 static int s_talk_uses;
 static bool s_was_talking;
@@ -155,6 +171,27 @@ static void face_pill_fit(int marks_w)
     lv_obj_set_style_max_width(s_pill.text, m, 0);
     s_text_max = m;
 }
+
+#if UI_WAKE_LINE
+/* The active wake phrase in the device language: with the label for the idle
+ * line ("Wake word "Hey Kubi""), or the quoted phrase alone for the pill after
+ * a key changed it. False, and nothing to show, while the wake word is
+ * switched off. The phrase is a name and stays untranslated, as in the Quick
+ * Settings row. */
+static bool wake_text(char *out, size_t cap, bool with_label)
+{
+    wakeword_status_t ws;
+    wakeword_get_status(&ws);
+    if (!ws.enabled) return false;
+    const char *phrase = wakeword_phrase_text(wakeword_get_phrase());
+    if (with_label) {
+        snprintf(out, cap, "%s \"%s\"", i18n_str(I18N_UI2_WAKEWORD), phrase);
+    } else {
+        snprintf(out, cap, "\"%s\"", phrase);
+    }
+    return true;
+}
+#endif
 
 /* Draw nothing for a character the face cannot show (LVGL would draw an
  * empty box): spaces of odd widths become a plain space, zero-width marks and
@@ -504,6 +541,9 @@ static void scene_timer_cb(lv_timer_t *timer)
         i18n_style_label(s_hint, I18N_FONT_16);
         i18n_style_label(s_pill.text, I18N_FONT_16);
         i18n_style_label(s_top.text, I18N_FONT_16);
+#if UI_WAKE_LINE
+        i18n_style_label(s_wake, I18N_FONT_16);
+#endif
     }
 
     ui_transient_t tr;
@@ -742,7 +782,14 @@ static void scene_timer_cb(lv_timer_t *timer)
      * and the error text too */
     aura_orb_set_backdrop(s_watch || s_face ? (reply_shown || cap_shown || err) : (reply_shown && !err));
 
-    /* bottom zone: lock hint > volume > mute hint > error > state pill */
+    /* bottom zone: lock hint > volume > wake phrase (a key changed it) > mute
+     * hint > error > state pill; without touch the idle wake line below */
+#if UI_WAKE_LINE
+    char wake_pill_text[64];
+    const bool wake_pill = tr.wake && wake_text(wake_pill_text, sizeof(wake_pill_text), false);
+#else
+    const bool wake_pill = false;
+#endif
     char line[64];
     if (tr.lock) {
         if (tr.lock_remaining > 0) {
@@ -765,6 +812,15 @@ static void scene_timer_cb(lv_timer_t *timer)
         kbx_pill_set_spinning(&s_pill, false);
         kbx_set_hidden(s_pill.obj, false);
         kbx_set_hidden(s_hint, true);
+#if UI_WAKE_LINE
+    } else if (wake_pill) {
+        kbx_pill_set_kind(&s_pill, KBX_PILL_BRAND);
+        face_pill_fit(0);
+        kbx_pill_set(&s_pill, 0, NULL, wake_pill_text);
+        kbx_pill_set_spinning(&s_pill, false);
+        kbx_set_hidden(s_pill.obj, false);
+        kbx_set_hidden(s_hint, true);
+#endif
     } else if (muted) {
         kbx_set_text(s_hint, i18n_str(I18N_UI2_HOLD_UNMUTE));
         kbx_set_hidden(s_hint, false);
@@ -788,7 +844,19 @@ static void scene_timer_cb(lv_timer_t *timer)
         kbx_set_hidden(s_hint, true);
         kbx_pill_set_spinning(&s_pill, false);
     }
-    kbx_set_hidden(s_err_btn, !(err && retry && !tr.lock && !tr.volume));
+    kbx_set_hidden(s_err_btn, !(err && retry && !tr.lock && !tr.volume && !wake_pill));
+#if UI_WAKE_LINE
+    {
+        /* Idle and nothing else in the bottom zone: name the active wake
+         * phrase in one quiet line; no line while the wake word is off. */
+        char wl[96];
+        const bool wake_line = sc.aura == AURA_INACTIVE && sc.pill_id == I18N__COUNT && !muted && !err &&
+                               !tr.info && !tr.lock && !tr.volume && !wake_pill && !audio_is_speaking() &&
+                               audio_play_agent_idle() && wake_text(wl, sizeof(wl), true);
+        if (wake_line) kbx_set_text(s_wake, wl);
+        kbx_set_hidden(s_wake, !wake_line);
+    }
+#endif
 #if CONFIG_KBX_HOME_SCREEN
     {
         const bool quiet = sc.aura == AURA_INACTIVE && !err && !tr.info && !audio_is_speaking() &&
@@ -796,8 +864,8 @@ static void scene_timer_cb(lv_timer_t *timer)
         if (s_watch) {
             /* The rims stay; the room climate fills the bottom one while the
              * box is quiet and gives it to the state pill otherwise. */
-            ui_home_watch_tick(quiet && sc.pill_id == I18N__COUNT && !tr.lock && !tr.volume && !muted, muted,
-                               conversation ? i18n_str(I18N_CONVERSATION) : NULL);
+            ui_home_watch_tick(quiet && sc.pill_id == I18N__COUNT && !tr.lock && !tr.volume && !wake_pill &&
+                               !muted, muted, conversation ? i18n_str(I18N_CONVERSATION) : NULL);
         } else {
             /* Room display while idle; the voice scene owns turns, errors and info.
              * Keep the voice scene while the reply's last audio still plays. */
@@ -888,6 +956,18 @@ void ui_scene_build(lv_display_t *disp)
                             P->caption_w);
     lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, P->pill_cy - 20);
     lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
+
+#if UI_WAKE_LINE
+    /* idle wake phrase: one quiet 16 px line, centred on the bottom zone below
+     * the room display (classic) or in the gap between the mark and the
+     * bottom rim (watch) */
+    s_wake = kbx_label(scr, I18N_FONT_16, KBX_COL_TEXT_MID);
+    lv_obj_set_style_max_width(s_wake, P->caption_w, 0);
+    lv_label_set_long_mode(s_wake, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(s_wake, LV_ALIGN_CENTER, 0,
+                 (s_watch && P->shape == KBX_SHAPE_WIDE ? WAKE_LINE_WATCH_CY : (int)P->pill_cy) - (int)P->h / 2);
+    lv_obj_add_flag(s_wake, LV_OBJ_FLAG_HIDDEN);
+#endif
 
     /* R-11 error: one line (20 px), a retry pill (the whole screen is the
      * tap target), and the short reason code in secondary text */

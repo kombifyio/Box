@@ -190,6 +190,18 @@ int esp_websocket_client_kbx_writable(esp_websocket_client_handle_t client, int 
     return esp_transport_poll_write(client->transport, timeout_ms);
 }
 
+/* KOMBIFY-PATCH: firmware TLS parent for wss (kbx_net/kbx_tls.c). When set,
+ * the wss transport runs over the transport the factory returns (TLS 1.3
+ * resumption, pre-connected socket) instead of esp_transport_ssl_init(). That
+ * transport checks the certificate bundle itself, so the config's TLS options
+ * are not applied to it. */
+static esp_transport_handle_t (*s_kbx_tls_parent)(void);
+
+void esp_websocket_client_kbx_set_tls_parent(esp_transport_handle_t (*factory)(void))
+{
+    s_kbx_tls_parent = factory;
+}
+
 static esp_err_t esp_websocket_new_buf(esp_websocket_client_handle_t client, bool is_tx)
 {
 #ifdef CONFIG_ESP_WS_CLIENT_ENABLE_DYNAMIC_BUFFER
@@ -633,11 +645,17 @@ static esp_err_t esp_websocket_client_create_transport(esp_websocket_client_hand
         esp_transport_list_add(client->transport_list, ws, WS_OVER_TCP_SCHEME);
         ESP_WS_CLIENT_ERR_OK_CHECK(TAG, set_websocket_transport_optional_settings(client, WS_OVER_TCP_SCHEME), return ESP_FAIL;)
     } else if (strcasecmp(client->config->scheme, WS_OVER_TLS_SCHEME) == 0) {
-        esp_transport_handle_t ssl = esp_transport_ssl_init();
+        /* KOMBIFY-PATCH: firmware TLS parent (esp_websocket_client_kbx_set_tls_parent). */
+        esp_transport_handle_t ssl = s_kbx_tls_parent ? s_kbx_tls_parent() : NULL;
+        const bool kbx_parent = ssl != NULL;
+        if (!ssl) {
+            ssl = esp_transport_ssl_init();
+        }
         ESP_WS_CLIENT_MEM_CHECK(TAG, ssl, return ESP_ERR_NO_MEM);
 
         esp_transport_set_default_port(ssl, WEBSOCKET_SSL_DEFAULT_PORT);
         esp_transport_list_add(client->transport_list, ssl, "_ssl"); // need to save to transport list, for cleanup
+        if (!kbx_parent) { /* KOMBIFY-PATCH: stock SSL transport options only */
         if (client->keep_alive_cfg.keep_alive_enable) {
             esp_transport_ssl_set_keep_alive(ssl, &client->keep_alive_cfg);
         }
@@ -689,6 +707,7 @@ static esp_err_t esp_websocket_client_create_transport(esp_websocket_client_hand
             ESP_LOGE(TAG, "cert_common_name requires ESP-IDF 5.1.0 or later");
 #endif
         }
+        } /* KOMBIFY-PATCH: end of stock SSL transport options */
 
         esp_transport_handle_t wss = esp_transport_ws_init(ssl);
         ESP_WS_CLIENT_MEM_CHECK(TAG, wss, return ESP_ERR_NO_MEM);
