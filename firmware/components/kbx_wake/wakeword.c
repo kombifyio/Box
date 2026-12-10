@@ -1152,17 +1152,16 @@ static void detector_task(void *arg)
                 (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active());
             /* Only a candidate is announced as one: a hit at the manifest
              * cutoff is a turn already, not a phrase for the server to check.
-             * During a reply only such a confident hit barges in: a mere
-             * candidate there is most likely the reply saying the phrase, and
-             * the reply would be gone before the server could reject it. */
+             * User speech has priority: with echo
+             * cancellation the reply is gone from the microphone, so a
+             * candidate barges in too. The server keeps every candidate the
+             * Box chimed for; on 2026-12-09 the owner's own wake words scored
+             * 0.50-0.64, far below the confident bar. */
             const net_ws_wake_t *cand = candidate ? &wake : NULL;
-            if (barge && candidate) {
-                ESP_LOGI(TAG, "wake: candidate %.3f during the reply ignored (barge-in needs %.3f)",
-                         (double)mean, (double)local_bar);
-            } else {
-                started = barge ? net_ws_talk_barge_in(frame.mute_epoch, cand)
-                                : net_ws_talk_start_for_wakeword(frame.mute_epoch, cand);
-            }
+            if (barge && candidate)
+                ESP_LOGI(TAG, "wake: candidate %.3f barges in during the reply", (double)mean);
+            started = barge ? net_ws_talk_barge_in(frame.mute_epoch, cand)
+                            : net_ws_talk_start_for_wakeword(frame.mute_epoch, cand);
             if (started) {
                 ++s_hits_started;
                 if (candidate) {

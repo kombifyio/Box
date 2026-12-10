@@ -11,7 +11,7 @@
  * kept so the server can hear the phrase it must verify.
  *
  * Two-stage wake word: where the session's server verifies a candidate
- * before it connects a provider (net_ws_wake_verifies, the Cloud),
+ * before it connects a provider (net_ws_wake_verifies, the kombify Cloud),
  * the detector runs the phrase's low candidate cutoff from its model
  * manifest and hands the candidate and its pre-roll to the voice client. The
  * server transcribes the phrase, accepts or rejects it, and only an accepted

@@ -671,14 +671,19 @@ void audio_log_play_status(void)
 
 #define CAPTURE_BLOCK_FRAMES 480U
 #define CAPTURE_BLOCKS_PER_20MS 2U
-/* 480 ms ring in PSRAM (1.9 KB per block, ~92 KB), fixed for the whole
- * run: the low-priority wake-word observer may fall behind briefly without
- * losing audio. The tap and UAC readers keep their dev7 bound of 160 ms
- * (CAPTURE_READER_MAX_LAG_BLOCKS), which is always inside the ring. */
-#define CAPTURE_RING_BLOCKS 48U
+/* 2 s ring in PSRAM (1.9 KB per block, ~384 KB), fixed for the whole run:
+ * the low-priority wake-word observer and the talk reader may fall behind
+ * without losing audio. The UAC reader keeps its dev7 bound of 160 ms
+ * (CAPTURE_READER_MAX_LAG_BLOCKS) for latency. The talk reader may lag up to
+ * CAPTURE_TALK_MAX_LAG_BLOCKS: a TLS handshake or flash write stalled it for
+ * 1.5-1.7 s on 2026-12-09, which ended three turns on the 160 ms bound. */
+#define CAPTURE_RING_BLOCKS 200U
 #define CAPTURE_READER_MAX_LAG_BLOCKS 16U
+#define CAPTURE_TALK_MAX_LAG_BLOCKS (CAPTURE_RING_BLOCKS - 16U)
 _Static_assert(CAPTURE_READER_MAX_LAG_BLOCKS <= CAPTURE_RING_BLOCKS,
                "reader lag bound must fit the ring");
+_Static_assert(CAPTURE_TALK_MAX_LAG_BLOCKS < CAPTURE_RING_BLOCKS,
+               "talk lag bound must fit the ring");
 #define CAPTURE_BLOCK_FLAG_GAP (1U << 0)
 #define CAPTURE_TASK_STACK_BYTES 4096U
 #define CAPTURE_TASK_PRIORITY 7U
@@ -699,6 +704,9 @@ typedef struct {
     bool active;
     bool valid;
     uint32_t next_sequence;
+    /* Blocks of the current 20 ms frame already copied when a read timed
+     * out: the next read continues there instead of losing them. */
+    size_t pending_blocks;
     uint32_t mute_epoch;
     audio_capture_telemetry_t telemetry;
     pcm_dsp_t dsp;
@@ -1441,7 +1449,7 @@ static esp_err_t capture_wait_for_block(uint32_t sequence,
         const uint32_t latest = capture_ready_sequence();
         if (latest != 0) {
             const int32_t distance = (int32_t)(latest - sequence);
-            if (distance >= (int32_t)CAPTURE_READER_MAX_LAG_BLOCKS) {
+            if (distance >= (int32_t)CAPTURE_TALK_MAX_LAG_BLOCKS) {
                 if (overflow) {
                     *overflow = true;
                 }
@@ -2041,9 +2049,18 @@ esp_err_t audio_capture_read_16k(int16_t frame[AUDIO_CAPTURE_16K_FRAME_SAMPLES],
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* Capture is the primitive: a stalled reader, a
+     * lapped ring or a short I2S block costs at most the audio that is really
+     * gone, never the turn. A short block is used as it is (the broker zeroes
+     * what it missed); a reader that fell out of the ring resumes at the
+     * oldest block still held; a read that times out keeps what it already
+     * copied and returns ESP_ERR_TIMEOUT for the caller to read again. Only a
+     * mute invalidates the turn. */
     const TickType_t start = xTaskGetTickCount();
     const TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
-    for (size_t block_index = 0; block_index < CAPTURE_BLOCKS_PER_20MS; ++block_index) {
+    size_t block_index = s_capture_turn.pending_blocks;
+    unsigned resyncs = 0;
+    while (block_index < CAPTURE_BLOCKS_PER_20MS) {
         const TickType_t elapsed = xTaskGetTickCount() - start;
         const uint32_t remaining_ms = elapsed >= timeout_ticks
                                           ? 0
@@ -2054,26 +2071,33 @@ esp_err_t audio_capture_read_16k(int16_t frame[AUDIO_CAPTURE_16K_FRAME_SAMPLES],
                                                      s_capture_turn_block,
                                                      remaining_ms,
                                                      &overflow);
-        if (err != ESP_OK || s_capture_turn_block->flags != 0 ||
-            s_capture_turn_block->frames != CAPTURE_BLOCK_FRAMES) {
-            const audio_capture_fault_t fault = overflow
-                                                    ? AUDIO_CAPTURE_FAULT_OVERFLOW
-                                                    : (err == ESP_ERR_TIMEOUT
-                                                           ? AUDIO_CAPTURE_FAULT_TIMEOUT
-                                                           : AUDIO_CAPTURE_FAULT_GAP);
-            capture_turn_invalidate(fault);
+        if (overflow && resyncs++ < 2U) {
+            const uint32_t latest = capture_ready_sequence();
+            const uint32_t back = CAPTURE_TALK_MAX_LAG_BLOCKS - 8U;
+            s_capture_turn.next_sequence = latest > back ? latest - back : 1U;
+            s_capture_turn.telemetry.overflow_count++;
+            continue;
+        }
+        if (err != ESP_OK) {
+            s_capture_turn.pending_blocks = block_index;
             if (telemetry) {
                 *telemetry = s_capture_turn.telemetry;
             }
             xSemaphoreGive(s_capture_turn_lock);
-            return err == ESP_OK ? ESP_ERR_INVALID_RESPONSE : err;
+            return ESP_ERR_TIMEOUT;
+        }
+        if (s_capture_turn_block->flags != 0 ||
+            s_capture_turn_block->frames != CAPTURE_BLOCK_FRAMES) {
+            s_capture_turn.telemetry.gap_count++;
         }
         memcpy(&s_capture_turn_stereo[block_index * CAPTURE_BLOCK_FRAMES * 2U],
                s_capture_turn_block->stereo,
                sizeof(s_capture_turn_block->stereo));
         s_capture_turn.telemetry.last_sequence = sequence;
         s_capture_turn.next_sequence = capture_sequence_next(sequence);
+        ++block_index;
     }
+    s_capture_turn.pending_blocks = 0;
 
     size_t samples = 0;
     mute = audio_mute_snapshot();

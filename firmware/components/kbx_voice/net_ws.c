@@ -149,7 +149,7 @@ static uint32_t s_revision;
 static uint32_t s_session_revision;
 static bool s_cloud_session;
 /* Voice route (D-2026-11-07-09): a cloud-paired box (a signed-in account)
- * always talks to the person's Companion (registered kombify-ai
+ * always talks to the person's kombify Companion (registered kombify-ai
  * harness with Assist history, memory and equipment). The plain SpeechKit
  * voice agent answers a self-hosted server (no account) and a request whose
  * Companion session cannot be opened (s_turn_fast), and says so. There is no
@@ -196,6 +196,19 @@ static int64_t s_prepare_wanted_until_us;
 static volatile bool s_bg_busy;
 static bool s_used_prepared;  /* current request dialed a prepared ticket */
 static bool s_retry_cold;     /* that ticket was refused: mint once more */
+
+/* Capture is the primitive: a session start the server
+ * refuses (limit, budget, capacity, provider) or a socket that breaks before
+ * any answer does not end the turn. The Box opens a fresh session and
+ * replays the whole turn from the FIFO, which retains sent frames until the
+ * reply starts. Not after an answer or a tool call: a replay could repeat an
+ * action. */
+#define SESSION_RESTARTS_MAX 3U
+static uint8_t s_restarts;            /* this request */
+static bool s_restart_pending;        /* an error frame asked for one */
+static char s_restart_why[40];
+static int64_t s_restart_at_us;       /* next open not before */
+static bool s_turn_acted;             /* a tool ran in this session attempt */
 
 /* Fast route: in the follow-up window the prepared plain session also gets
  * its WebSocket dialed when the server keeps unstarted sockets open
@@ -609,6 +622,36 @@ static void publish_server_error_locked(const char *code, const cJSON *message, 
     if (cJSON_IsString(message) && message->valuestring[0])
         ESP_LOGW(TAG, "server error text (log only): %.120s", message->valuestring);
     publish_error_locked(&e);
+}
+
+/* Caller holds s_lock. True when a refused or broken session start may be
+ * replaced by a fresh one that hears the whole turn again: nothing was
+ * answered or done yet, and a new session can change the outcome (limits,
+ * budget, capacity, provider, transport). Signed out, no voice right,
+ * missing consent or no network are not changed by a retry; a governed mode
+ * change is never replayed (its server says so). */
+static bool restart_allowed_kind_locked(const char *code, kbx_voice_error_kind_t kind)
+{
+    if (!s_requested || s_output_seen || s_reply_started || s_reply_done || s_turn_acted ||
+        s_wake_rejected || s_restarts >= SESSION_RESTARTS_MAX)
+        return false;
+    if (code && strstr(code, "conversation_control")) return false;
+    switch (kind) {
+    case KBX_VOICE_ERR_SIGNIN:
+    case KBX_VOICE_ERR_RIGHT:
+    case KBX_VOICE_ERR_CONSENT:
+    case KBX_VOICE_ERR_OFFLINE:
+        return false;
+    default:
+        return true;
+    }
+}
+
+static bool restart_allowed_locked(const char *code, const char *klass)
+{
+    kbx_voice_error_t e;
+    kbx_voice_error_set_served(&e, code && code[0] ? code : "ws_closed", klass);
+    return restart_allowed_kind_locked(e.code, e.kind);
 }
 
 static int ms_since_tap(int64_t t)
@@ -1154,12 +1197,12 @@ static esp_err_t mint_session(bool prepare, uint32_t epoch)
             "\"target_agent_id\":\"%s\",\"ai_session_id\":\"%s\","
             "\"harness_id\":\"kombify-ai\",\"composer_surface\":\"box\"", target, s_assist_session_id);
     } else {
-        /* The fast route names its surface too: on Cloud the Gateway
+        /* The fast route names its surface too: on kombify Cloud the Gateway
          * then delegates the server-side tool credential to SpeechKit for this
          * session (consent and entitlements permitting). The Box never sees it. */
         strlcpy(s_mint_fields, cloud ? "\"composer_surface\":\"box\"" : "", sizeof(s_mint_fields));
     }
-    /* On Cloud the session counts against this board, never against
+    /* On kombify Cloud the session counts against this board, never against
      * the account's other boards: name the edge device id of this mint's own
      * account, once a check-in confirmed it (else the body names none). */
     char device[64] = "";
@@ -1491,6 +1534,7 @@ static void handle_ws_text(const char *buf, size_t length)
             const char *ev = cJSON_IsString(jev) ? jev->valuestring : "";
             const cJSON *jname = cJSON_GetObjectItemCaseSensitive(root, "name");
             if (!strcmp(type, "tool_call") || !strcmp(ev, "tool_call")) {
+                s_turn_acted = true;
                 tool_activity(cJSON_IsString(jname) ? jname->valuestring : "tool", false);
                 ESP_LOGI(TAG, "tool call: %s", s_tool_name);
             } else if (!strcmp(ev, "tool_result_ack")) {
@@ -1563,11 +1607,20 @@ static void handle_ws_text(const char *buf, size_t length)
             ESP_LOGW(TAG, "server-error code=%s", code);
             bool no_effect = !strcmp(code, "conversation_control_busy") ||
                 !strcmp(code, "conversation_control_unsupported");
+            const cJSON *jclass = cJSON_GetObjectItemCaseSensitive(root, "class");
             if (s_mode_pending && no_effect) {
                 reject_pending_mode(code);
+            } else if (restart_allowed_locked(code, cJSON_IsString(jclass) ? jclass->valuestring : NULL)) {
+                /* No card: the lifecycle task opens a new session and replays
+                 * the turn (restart_session). */
+                const cJSON *jm = cJSON_GetObjectItemCaseSensitive(root, "message");
+                if (cJSON_IsString(jm) && jm->valuestring[0])
+                    ESP_LOGW(TAG, "server error text (log only): %.120s", jm->valuestring);
+                s_restart_pending = true;
+                strlcpy(s_restart_why, code, sizeof(s_restart_why));
             } else {
                 publish_server_error_locked(code, cJSON_GetObjectItemCaseSensitive(root, "message"),
-                                            cJSON_GetObjectItemCaseSensitive(root, "class"));
+                                            jclass);
                 cancel_request();
             }
         }
@@ -2327,6 +2380,69 @@ static void send_pending_mode(void)
     xSemaphoreGive(s_client_lock);
 }
 
+/* Caller is the lifecycle task: the session start was refused or broke before
+ * any answer (restart_allowed_locked). The socket and the server session go;
+ * capture, the FIFO (rewound to the turn's first frame) and the display stay,
+ * and the next open mints a fresh session that hears the whole turn. */
+static void restart_session(const char *why)
+{
+    if (s_client_lock) xSemaphoreTake(s_client_lock, portMAX_DELAY);
+    if (s_client) {
+        if (s_ws_connected && !s_ws_closed) {
+            static const char *STOP = "{\"type\":\"stop\"}";
+            esp_websocket_client_send_text(s_client, STOP, (int)strlen(STOP), pdMS_TO_TICKS(1000));
+        }
+        esp_websocket_client_close(s_client, pdMS_TO_TICKS(2000));
+        esp_websocket_client_destroy(s_client);
+        s_client = NULL;
+    }
+    if (s_client_lock) xSemaphoreGive(s_client_lock);
+    kbx_tls_preconnect_cancel();
+    s_ws_connected = false;
+    forget_session();
+    memset(s_http_auth, 0, sizeof(s_http_auth));
+    audio_play_agent_flush();
+    downlink_reset();
+    s_active = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int64_t now = esp_timer_get_time();
+    ++s_restarts;
+    s_restart_pending = false;
+    s_restart_at_us = now + (s_restarts == 1 ? 250000 : 1000000);
+    s_media_ready = false;
+    s_turn_listened = false;
+    s_ws_closed = false;
+    s_close_code = 0;
+    s_session_end_seen = false;
+    s_uplink_stopped = false;
+    s_audio_end_sent = false;
+    s_input_final_received = false;
+    s_reply_started = false;
+    s_reply_done = false;
+    s_output_seen = false;
+    s_turn_acted = false;
+    s_idle_since_us = 0;
+    s_expects_reply = -1;
+    s_reply_deadline_us = 0;
+    s_no_input_deadline_us = 0;
+    s_request_deadline_us = now + TALK_STARTUP_US;
+    s_uplink_blocked_since_us = 0;
+    s_wake_rejected = s_wake_verified = false;
+    s_mode_sent = false;
+    s_mode_deadline_us = 0;
+    s_retry_cold = true; /* mint a fresh session, never a prepared ticket */
+    s_t_path = "restart";
+    xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
+    size_t replay = kbx_voice_buffer_rewind(&s_pcm);
+    size_t queued = s_pcm.count;
+    xSemaphoreGive(s_pcm_lock);
+    ESP_LOGW(TAG, "session restart %u/%u after %s: the new session hears the turn again "
+             "(%u ms replayed, %u ms queued)", (unsigned)s_restarts, (unsigned)SESSION_RESTARTS_MAX,
+             why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U));
+    if (box_status_get(NULL) != KBX_HOST_LISTENING) box_status_set(KBX_HOST_WAKE);
+    xSemaphoreGive(s_lock);
+}
+
 /* Caller is the lifecycle task, a route_switch receipt was accepted. Leaves
  * the fast session (stop, close, DELETE: the account's conversation slot is
  * free again before the Companion session starts) and arms the next open for
@@ -2575,7 +2691,7 @@ static void net_ws_task(void *arg)
             cancel_request();
         }
         bool want = s_requested && available;
-        bool may_open = want && s_capture_started && !s_active;
+        bool may_open = want && s_capture_started && !s_active && now >= s_restart_at_us;
         if (may_open) s_transport_idle = false;
         uint32_t attempt = s_revision;
         xSemaphoreGive(s_lock);
@@ -2595,6 +2711,19 @@ static void net_ws_task(void *arg)
                 s_active = true;
             } else {
                 xSemaphoreTake(s_lock, portMAX_DELAY);
+                const char *open_code = s_attempt_err.kind != KBX_VOICE_ERR_NONE ? s_attempt_err.code : "session_open";
+                if (s_requested && s_revision == attempt &&
+                    restart_allowed_kind_locked(open_code, s_attempt_err.kind != KBX_VOICE_ERR_NONE
+                                                               ? s_attempt_err.kind : KBX_VOICE_ERR_UNKNOWN)) {
+                    /* A refused start (limit, budget, capacity, a 5xx) is
+                     * not the end of the turn: the words wait in the FIFO
+                     * and the next pass mints again. */
+                    xSemaphoreGive(s_lock);
+                    memset(s_http_auth, 0, sizeof(s_http_auth));
+                    restart_session(open_code);
+                    s_transport_idle = true;
+                    continue;
+                }
                 if (s_requested && s_revision == attempt) {
                     if (s_attempt_err.kind != KBX_VOICE_ERR_NONE) publish_error_locked(&s_attempt_err);
                     else publish_locked(KBX_VOICE_ERR_UNKNOWN, 0, "session_open");
@@ -2611,6 +2740,26 @@ static void net_ws_task(void *arg)
             continue;
         } else if (s_active) {
             bool timeout = !s_ws_connected && esp_timer_get_time() > s_connect_deadline_us;
+            if (want && (s_restart_pending || ((s_ws_closed || timeout) && !s_session_end_seen) ||
+                         (s_ws_closed && s_used_prepared && !s_start_sent && !s_retry_cold))) {
+                /* An error frame asked for a new session, or the socket
+                 * broke before any answer: open a fresh one and replay. A
+                 * prepared ticket refused at upgrade keeps its own cheaper
+                 * retry below. */
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                bool prepared_retry = s_used_prepared && !s_start_sent && !s_retry_cold && !s_restart_pending;
+                char why[sizeof(s_restart_why)];
+                strlcpy(why, s_restart_pending ? s_restart_why : (timeout ? "ws_timeout" : "ws_closed"),
+                        sizeof(why));
+                bool restart = !prepared_retry &&
+                    (s_restart_pending || restart_allowed_locked(why, NULL));
+                if (!restart) s_restart_pending = false;
+                xSemaphoreGive(s_lock);
+                if (restart) {
+                    restart_session(why);
+                    continue;
+                }
+            }
             if (!want || s_ws_closed || timeout) {
                 /* A prepared ticket the server refused at upgrade: mint once
                  * more inside the same tap; the buffered speech is kept. */
@@ -2731,19 +2880,49 @@ static void talk_uplink_task(void *arg)
         uint64_t lvl_sq = 0;
         int lvl_peak = 0;
         unsigned lvl_frames = 0;
+        /* Capture is the primitive: a stalled or lapped
+         * microphone ring is recovered by audio_capture_read_16k and never
+         * ends the turn. Only a mute (the owner's action) stops capture; a
+         * microphone that delivers nothing for STALL_END_MS ends the input,
+         * and what was captured is still sent and answered. */
+        enum { STALL_END_MS = 2000 };
+        uint32_t stalled_ms = 0;
+        uint32_t seen_gaps = 0, seen_overflows = 0;
+        bool muted = false;
         while (ok && s_talk_active && s_requested && revision == s_revision) {
             audio_capture_telemetry_t tel = {0};
             esp_err_t err = audio_capture_read_16k(frame,
                 AUDIO_CAPTURE_MAX_READ_TIMEOUT_MS, &tel);
+            if (err == ESP_ERR_TIMEOUT) {
+                stalled_ms += AUDIO_CAPTURE_MAX_READ_TIMEOUT_MS;
+                if (stalled_ms >= STALL_END_MS) {
+                    ESP_LOGW(TAG, "talk capture: no microphone audio for %u ms; input ends, "
+                             "the captured words are still sent", (unsigned)stalled_ms);
+                    break;
+                }
+                continue;
+            }
             if (err != ESP_OK || !tel.valid || tel.fault != AUDIO_CAPTURE_FAULT_NONE) {
+                muted = tel.fault == AUDIO_CAPTURE_FAULT_MUTED || audio_is_muted();
                 ok = false;
                 break;
             }
+            stalled_ms = 0;
+            if (tel.gap_count != seen_gaps || tel.overflow_count != seen_overflows) {
+                ESP_LOGW(TAG, "talk capture recovered: gaps=%u overflows=%u (turn kept)",
+                         (unsigned)tel.gap_count, (unsigned)tel.overflow_count);
+                seen_gaps = tel.gap_count;
+                seen_overflows = tel.overflow_count;
+            }
             xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
             /* Recheck after read and while holding the same lock as scrub. */
-            if (s_requested && s_talk_active && revision == s_revision)
-                ok = kbx_voice_buffer_push(&s_pcm, frame);
+            /* A push fails only on a FIFO the turn itself invalidated (reply
+             * start, cancel): capture just ends there. It never fills: see
+             * voice_buffer.h. */
+            bool kept = !(s_requested && s_talk_active && revision == s_revision) ||
+                kbx_voice_buffer_push(&s_pcm, frame);
             xSemaphoreGive(s_pcm_lock);
+            if (!kept) break;
             if (lvl_frames < 50U) {
                 for (int i = 0; i < AUDIO_CAPTURE_16K_FRAME_SAMPLES; i++) {
                     int v = frame[i] < 0 ? -frame[i] : frame[i];
@@ -2761,14 +2940,23 @@ static void talk_uplink_task(void *arg)
         }
         (void)audio_capture_stop_16k();
         memset(frame, 0, sizeof(frame));
+        xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
+        uint32_t fifo_dropped = s_pcm.dropped;
+        xSemaphoreGive(s_pcm_lock);
+        if (fifo_dropped)
+            ESP_LOGW(TAG, "talk FIFO full: kept the first %u s, %u ms after them not kept",
+                     (unsigned)(KBX_VOICE_BUFFER_FRAMES / 50U), (unsigned)(fifo_dropped * 20U));
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (revision == s_revision && s_requested) {
-            if (!ok) {
-                ++s_talk_faults;
-                ESP_LOGW(TAG, "talk capture invalid or startup buffer exhausted; cancel");
-                publish_locked(KBX_VOICE_ERR_UNKNOWN, 0, "microphone");
-                cancel_request();
+            if (!ok && muted) {
+                /* The owner muted: the lifecycle task ends the request
+                 * without a card. */
+                ESP_LOGI(TAG, "talk capture stopped: microphone muted");
             } else {
+                if (!ok) {
+                    ++s_talk_faults;
+                    ESP_LOGW(TAG, "talk capture could not continue; input ends, the captured words are still sent");
+                }
                 s_input_complete = true;
             }
         }
@@ -2861,6 +3049,10 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     }
     /* A new tap is the retry: clear the previous failure and timing. */
     memset(&s_error, 0, sizeof(s_error));
+    s_restarts = 0;
+    s_restart_pending = false;
+    s_restart_at_us = 0;
+    s_turn_acted = false;
     caption_reset();
     /* Two-stage wake word: this turn's candidate and its pre-roll. The FIFO
      * was reset above and the uplink worker is not notified yet, so the
@@ -2894,7 +3086,7 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
         if (wake->preroll && frames) {
             xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
             for (size_t i = 0; i < frames; ++i)
-                (void)kbx_voice_buffer_push(&s_pcm,
+                kbx_voice_buffer_push_preroll(&s_pcm,
                     wake->preroll + i * PCM_DSP_OUTPUT_SAMPLES_20MS);
             xSemaphoreGive(s_pcm_lock);
             s_wake_preroll_ms = (uint16_t)(frames * 20U);
@@ -2937,7 +3129,7 @@ bool net_ws_talk_start_for_wakeword(uint32_t mute_epoch, const net_ws_wake_t *wa
     return mute_epoch != 0 && start_talk_request(false, mute_epoch, wake);
 }
 
-/* The Cloud server verifies a wake candidate before it starts the
+/* The kombify Cloud server verifies a wake candidate before it starts the
  * provider (voiceagent wake_verify.go). A bare self-hosted server of an
  * older build does not, so the detector keeps its manifest cutoff there. */
 bool net_ws_wake_verifies(void)
