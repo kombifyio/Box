@@ -16,6 +16,7 @@ config KBX_BOARD_WAVESHARE_185C
     select KBX_OTA_LEGACY_ASSET_NAMES
     select KBX_AUDIO_CODEC_ES8311
     select KBX_AUDIO_ADC_ES7210
+    select KBX_VOICE_BARGE_IN
 
 config KBX_BOARD_WAVESHARE_RLCD42
     bool "Waveshare ESP32-S3-RLCD-4.2 (reflective 400x300, buttons)"
@@ -26,6 +27,7 @@ config KBX_BOARD_WAVESHARE_RLCD42
     select KBX_AUDIO_CAPTURE_TDM4
     select KBX_AUDIO_AEC
     select KBX_AEC_DEFAULT_ON
+    select KBX_VOICE_BARGE_IN
     select KBX_BATTERY
     select KBX_ENV_SENSOR
     select KBX_STOP_WORD
@@ -79,6 +81,14 @@ config KBX_AUDIO_AEC
 
 # Enable AEC at boot where the captured speaker loopback is verified.
 config KBX_AEC_DEFAULT_ON
+    bool
+
+# Voice barge-in where the board has no echo canceller (barge_in.c,
+# docs/voice-barge-in.md): the reply is ducked first and only a person who
+# keeps speaking over the ducked reply interrupts it, so the box's own echo
+# cannot trip it. Selected for every board; the detector stays idle where the
+# echo canceller is active (there the wake word barges in instead).
+config KBX_VOICE_BARGE_IN
     bool
 
 config KBX_BATTERY

@@ -289,9 +289,12 @@ static void frames(const char *dir, const char *loc)
     reset_state(); error(KBX_VOICE_ERR_CONSENT, 0, "voice_consent_required");
     run_ms(500); SHOT("R-11b-error-consent");
 
-    /* One error-class journey frame per class of the voice error model. */
+    /* One frame per class of the voice error model that still has a card; the
+     * limit class has none (R-11c). */
+    /* A limit is never a card (D-2026-12-09-02 rule 2): the frame keeps the
+     * listening stage and the turn, with no error line at all. */
     reset_state(); error(KBX_VOICE_ERR_LIMIT, 0, "quota_exhausted");
-    run_ms(500); SHOT("R-11c-error-limit");
+    run_ms(500); SHOT("R-11c-limit-held-no-card");
 
     reset_state(); error(KBX_VOICE_ERR_RIGHT, 403, "permission_denied");
     run_ms(500); SHOT("R-11d-error-right");

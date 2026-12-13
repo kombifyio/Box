@@ -2,6 +2,10 @@
 
 /* User-facing voice failure classes. Every failed tap ends in exactly one of
  * these so the display can say why, and offer the matching next step.
+ * Exception: the two limit classes (LIMIT, BUSY) are never shown and never end
+ * the turn - a spoken turn is never refused on a quota, budget, rate or
+ * concurrent-conversation limit (D-2026-12-09-02 rule 2); it stays held and the
+ * device keeps trying (kbx_voice_error_holds_turn).
  * SpeechKit names the class (limit, outage, right, consent, expired) of the
  * codes its model classes, on in-band error frames and HTTP error bodies
  * ("class"); the Box renders that class. Codes without a class (credential
@@ -28,6 +32,11 @@ typedef enum {
     KBX_VOICE_ERR_OFFLINE,  /* no Wi-Fi / no route / connect failed */
     KBX_VOICE_ERR_SIGNIN,   /* the Box's account credential was rejected: pair again */
     KBX_VOICE_ERR_SERVICE,  /* class outage: the service or a provider did not answer */
+    /* The two limit classes are the owner rules' never-refusals
+     * (D-2026-12-09-02 rule 2, AI-VOICE-SPEECHKIT-TARGET.md "Golden rules").
+     * They are classified so the log names what the server said, but they are
+     * never rendered: the turn stays held in the capture FIFO and the device
+     * keeps trying (kbx_voice_error_holds_turn). */
     KBX_VOICE_ERR_LIMIT,    /* class limit: credit budget, quota or rate limit reached */
     KBX_VOICE_ERR_BUSY,     /* class limit: the device's conversations are all running */
     KBX_VOICE_ERR_RIGHT,    /* class right: the plan or account lacks voice */
@@ -36,6 +45,16 @@ typedef enum {
     KBX_VOICE_ERR_REPLY,    /* the answer's audio could not be delivered (audio_downstream_failed); ask again */
     KBX_VOICE_ERR_UNKNOWN,  /* anything else: one generic sentence; the code goes to the log */
 } kbx_voice_error_kind_t;
+
+/* A held kind is a limit the device works around instead of reporting: the
+ * captured turn stays in the FIFO and the next attempt mints again, with no
+ * refusal card and no end of the conversation (D-2026-12-09-02 rule 2: quota is
+ * a soft, server-side limit, never an edge refusal). Pure, so the native test
+ * pins the set. */
+static inline bool kbx_voice_error_holds_turn(kbx_voice_error_kind_t kind)
+{
+    return kind == KBX_VOICE_ERR_LIMIT || kind == KBX_VOICE_ERR_BUSY;
+}
 
 #define KBX_VOICE_ERROR_CODE_MAX 64U
 #define KBX_VOICE_ERROR_SHORT_MAX 40U
@@ -59,7 +78,8 @@ static inline bool kbx_voice_error_any(const char *code, const char *reason, con
 
 /* A served class (SpeechKit's voice error class model) -> display kind. The
  * limit class splits by its reason: a device whose conversations are all
- * running says so; every other limit is a used-up budget or rate. */
+ * running is BUSY, every other limit is a used-up budget or rate. Both are held
+ * kinds: named in the log, never shown, never the end of the turn. */
 static inline kbx_voice_error_kind_t kbx_voice_error_from_class(const char *klass, const char *code)
 {
     if (!klass || !klass[0]) return KBX_VOICE_ERR_NONE;

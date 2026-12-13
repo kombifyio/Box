@@ -84,6 +84,29 @@ original names. The CI builder produces both boards in one artifact.
 
    Current device image and its accepted evidence: [`docs/device-baseline.md`](../docs/device-baseline.md).
 
+## Voice: never a refusal, barge-in on every board
+
+Two rules bind the firmware: capture is the primitive, and a spoken turn is
+always answered.
+
+- **No limit card, no self-throttle.** The limit classes of the voice error model
+  (`KBX_VOICE_ERR_LIMIT`, `KBX_VOICE_ERR_BUSY`: quota, budget, rate, all
+  conversations running) are never shown and never end a turn
+  (`kbx_voice_error_holds_turn`). The words stay in the capture FIFO and
+  `net_ws.c` mints again with a growing spacing until the request's own deadline
+  ends it; a limit that arrives after the answer started ends that reply, not
+  the conversation. The background warm-up backoff and the follow-up stage
+  budget (`assist.max_followups`) bound only what the box does by itself, never a
+  stage in which the person spoke.
+- **Voice barge-in without an echo canceller.** The round 1.85C has no speaker
+  loopback, so the reply is ducked first and only a person who keeps talking over
+  the ducked reply interrupts it, with `1.2 s` of the spoken pre-roll carried
+  into the new turn. Thresholds, calibration (`KBX barge?`,
+  `KBX barge coupling <dB>`) and the physical acceptance:
+  [docs/voice-barge-in.md](../docs/voice-barge-in.md). The RLCD 4.2 keeps its
+  echo canceller (wake word barge-in and spoken "Stop") and only uses this
+  detector when the canceller is off (`KBX aec off`).
+
 ## Voice-state feedback and reply overlay
 
 Both S3 boards (and the C6 AMOLED tree, which includes the same header) take

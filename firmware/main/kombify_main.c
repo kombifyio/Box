@@ -18,6 +18,7 @@
 #include "display.h"
 #include "fw_ota.h"
 #include "battery.h"
+#include "barge_in.h"
 #include "stop_word.h"
 #include "env_sensor.h"
 #include "i18n.h"
@@ -131,6 +132,14 @@ void app_main(void)
     /* "Stop" while a reply plays; needs the echo canceller (audio_init). */
     if (stop_word_init() != ESP_OK) {
         ESP_LOGW(TAG, "stop word unavailable");
+    }
+#endif
+#if CONFIG_KBX_VOICE_BARGE_IN
+    /* Voice barge-in where there is no echo canceller (the round S3 board):
+     * the reply is ducked first, only a person who keeps speaking over it
+     * interrupts it (docs/voice-barge-in.md). */
+    if (barge_in_start() != 0) {
+        ESP_LOGW(TAG, "voice barge-in unavailable - tap still stops the reply");
     }
 #endif
 #if CONFIG_KBX_BATTERY

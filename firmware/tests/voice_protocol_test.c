@@ -4,6 +4,7 @@
 #include "voice_protocol.h"
 #include "voice_control.h"
 #include "voice_error.h"
+#include "barge_in.h"
 
 static kbx_voice_text_t message;
 
@@ -223,6 +224,169 @@ static void session_renewal(void)
     assert(!kbx_voice_close_renews(NULL));
 }
 
+/* The owner rules' never-refusals: the two limit classes are held (no card, the
+ * turn stays and is retried), every other class stays an error the display may
+ * show (D-2026-12-09-02 rule 2). */
+static void limit_classes_are_held(void)
+{
+    assert(kbx_voice_error_holds_turn(KBX_VOICE_ERR_LIMIT));
+    assert(kbx_voice_error_holds_turn(KBX_VOICE_ERR_BUSY));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_NONE));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_OFFLINE));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_SIGNIN));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_SERVICE));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_RIGHT));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_CONSENT));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_EXPIRED));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_REPLY));
+    assert(!kbx_voice_error_holds_turn(KBX_VOICE_ERR_UNKNOWN));
+
+    /* Every server shape that means a soft limit is held: a 429 throttle, a
+     * 402 budget, a served limit class and the device's own concurrent-
+     * conversation limit. */
+    kbx_voice_error_t e;
+    kbx_voice_error_from_http(429,
+        "{\"error\":\"speechkit_preflight_denied\",\"reason_code\":\"gateway_throttle\"}", &e);
+    assert(kbx_voice_error_holds_turn(e.kind));
+    kbx_voice_error_from_http(402, "{\"error\":{\"code\":\"speechkit_budget_exhausted\"}}", &e);
+    assert(kbx_voice_error_holds_turn(e.kind));
+    kbx_voice_error_from_http(403,
+        "{\"error\":{\"code\":\"voice_budget_required\",\"class\":\"limit\"}}", &e);
+    assert(kbx_voice_error_holds_turn(e.kind));
+    kbx_voice_error_from_http(409,
+        "{\"error\":{\"code\":\"per_device_limit_exceeded\",\"class\":\"limit\"}}", &e);
+    assert(kbx_voice_error_holds_turn(e.kind));
+    /* A refusal the person must act on keeps its card. */
+    kbx_voice_error_set_served(&e, "permission_denied", "right");
+    assert(!kbx_voice_error_holds_turn(e.kind));
+    kbx_voice_error_set_served(&e, "budget_unavailable", NULL);
+    assert(e.kind == KBX_VOICE_ERR_SERVICE && !kbx_voice_error_holds_turn(e.kind));
+}
+
+/* Arm a reply and move past its settle window: the blocks below test the
+ * decision, the settle guard has its own block. */
+static void barge_rearm(kbx_barge_t *s, int64_t *now)
+{
+    *now += KBX_BARGE_SETTLE_US;
+    kbx_barge_arm(s, *now - KBX_BARGE_SETTLE_US);
+}
+
+/* Voice barge-in without an echo canceller (round S3): the reply is ducked
+ * first and only a person who keeps talking over the ducked reply interrupts
+ * it, so the box's own echo can never cut its own answer (barge_in.h). */
+static void barge_in_decision(void)
+{
+    /* The playback reference is the peak the codec played (the VU is
+     * peak/32768 * 100): full scale is 0 dBFS, half of it -6 dB. */
+    assert(kbx_barge_playback_dbfs(0) == KBX_BARGE_SILENCE_DBFS);
+    assert(kbx_barge_playback_dbfs(100) == 0.0f);
+    assert(kbx_barge_playback_dbfs(50) > -6.1f && kbx_barge_playback_dbfs(50) < -5.9f);
+    assert(kbx_barge_playback_dbfs(4000) == 0.0f);   /* clipped, never over full scale */
+
+    int16_t frame[320];
+    memset(frame, 0, sizeof(frame));
+    assert(kbx_barge_dbfs(frame, 320) == KBX_BARGE_SILENCE_DBFS);
+    assert(kbx_barge_dbfs(NULL, 320) == KBX_BARGE_SILENCE_DBFS);
+    frame[7] = -32768;
+    assert(kbx_barge_dbfs(frame, 320) == 0.0f);
+
+    kbx_barge_t s;
+    int64_t now = 0;
+    unsigned i;
+    const float coupling = KBX_BARGE_COUPLING_DB;
+    const float played = -3.0f;
+    const float echo = played - coupling;   /* what the reply returns at the microphone */
+
+    /* A detector that was never armed decides nothing. */
+    kbx_barge_reset(&s);
+    assert(kbx_barge_step(&s, coupling, echo + 30.0f, played, now) == KBX_BARGE_NONE);
+
+    /* Settle window: the first echo reaches the microphone before the reference
+     * has caught up, so nothing decided there ducks or interrupts. */
+    kbx_barge_arm(&s, 0);
+    for (; now < KBX_BARGE_SETTLE_US; now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 30.0f, played, now) == KBX_BARGE_NONE);
+    }
+    assert(s.run == 0);
+
+    /* Self-echo alone, a whole reply long: nothing happens. */
+    barge_rearm(&s, &now);
+    for (i = 0; i < 500; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo, played, now) == KBX_BARGE_NONE);
+    }
+    /* A quiet room in a pause of the reply is not a voice either. */
+    barge_rearm(&s, &now);
+    for (i = 0; i < 500; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, KBX_BARGE_FLOOR_DBFS - 6.0f,
+            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+    }
+
+    /* A person 20 dB over the echo ducks the reply after 8 frames ... */
+    barge_rearm(&s, &now);
+    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
+    now += 20000;
+    /* ... and then stops: what is left falls the whole 12 dB with the ducked
+     * playback, so the confirmation explains it as echo and nothing interrupts. */
+    for (i = 0; i < 200; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo - KBX_BARGE_DUCK_DB,
+            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    }
+
+    /* A person who keeps talking over the ducked reply interrupts it: their
+     * voice did not fall with the playback. */
+    barge_rearm(&s, &now);
+    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
+    now += 20000;
+    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 20.0f,
+            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f,
+        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
+    now += 20000;
+
+    /* A coupling constant that overstates the loss is the dangerous case: the
+     * echo alone then stands over the expected echo and ducks the reply. The
+     * confirmation does not depend on the constant, so the box still never
+     * interrupts its own answer. */
+    const float biased = coupling + 10.0f;   /* expected echo 10 dB too low */
+    barge_rearm(&s, &now);
+    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, biased, echo, played, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, biased, echo, played, now) == KBX_BARGE_DUCK);
+    now += 20000;
+    for (i = 0; i < 400; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, biased, echo - KBX_BARGE_DUCK_DB,
+            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    }
+    /* Under the same wrong constant a person who does not fall still gets in. */
+    barge_rearm(&s, &now);
+    for (i = 0; i < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        (void)kbx_barge_step(&s, biased, echo, played, now);
+    }
+    now += KBX_BARGE_SETTLE_US;   /* the duck's own frames are over by now */
+    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, biased, echo + 20.0f,
+            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, biased, echo + 20.0f,
+        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
+    now += 20000;
+
+    /* One loud frame (a door, a cough) never even ducks. */
+    barge_rearm(&s, &now);
+    assert(kbx_barge_step(&s, coupling, echo + 40.0f, played, now) == KBX_BARGE_NONE);
+    assert(kbx_barge_step(&s, coupling, echo, played, now + 20000) == KBX_BARGE_NONE);
+    assert(s.run == 0);
+}
+
 int main(void)
 {
     control_receipts();
@@ -315,7 +479,10 @@ int main(void)
     tool_states();
     voice_routes();
     session_renewal();
+    limit_classes_are_held();
+    barge_in_decision();
 
-    puts("voice protocol phases, authenticated mode receipts, continuation bounds, route-switch receipts and cancellation: ok");
+    puts("voice protocol phases, authenticated mode receipts, continuation bounds, route-switch receipts, "
+         "held limit classes, voice barge-in decision and cancellation: ok");
     return 0;
 }

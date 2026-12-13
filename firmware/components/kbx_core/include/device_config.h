@@ -22,8 +22,10 @@
  *     clamped to [0.50, 0.999]). The reported wake object carries sensitivity,
  *     adaptive, cutoff, learned (steps) and stats (hits, near_misses, verified,
  *     rejected since boot); supports lists wake.sensitivity and wake.adaptive.
- *   - assist.max_followups (integer 0-3, optional): follow-up stages after
- *     a reply that expects an answer (KBX assist followups).
+ *   - assist.max_followups (integer 0-3, optional): follow-up stages the box
+ *     opens by itself after a reply that expects an answer (KBX assist
+ *     followups). A stage in which the person spoke always gets the next one:
+ *     the budget never refuses or ends a spoken turn (D-2026-12-09-02 rule 2).
  *   - assist.conversation (bool, optional, default on) and assist.turn_max_s
  *     (integer 30-3600, optional, default 120): conversation mode as the
  *     default of every tap and wake hit (KBX assist conversation) and how

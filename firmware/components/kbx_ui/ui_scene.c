@@ -433,8 +433,10 @@ static i18n_id_t error_message(const kbx_voice_error_t *e)
     case KBX_VOICE_ERR_OFFLINE: return I18N_ERR_OFFLINE;
     case KBX_VOICE_ERR_SIGNIN: return I18N_ERR_SIGNIN;
     case KBX_VOICE_ERR_SERVICE: return I18N_ERR_SERVICE;
-    case KBX_VOICE_ERR_LIMIT: return I18N_ERR_LIMIT;
-    case KBX_VOICE_ERR_BUSY: return I18N_ERR_BUSY;
+    /* LIMIT and BUSY have no sentence of their own: a limit is never a refusal
+     * on the edge (D-2026-12-09-02 rule 2), so no card exists for it. */
+    case KBX_VOICE_ERR_LIMIT:
+    case KBX_VOICE_ERR_BUSY: return I18N_ERR_UNKNOWN;
     case KBX_VOICE_ERR_RIGHT: return I18N_ERR_RIGHT;
     case KBX_VOICE_ERR_CONSENT: return I18N_ERR_CONSENT;
     case KBX_VOICE_ERR_EXPIRED: return I18N_ERR_EXPIRED;
@@ -451,7 +453,11 @@ static bool error_tick(bool allowed, bool *retry)
     static uint32_t s_shown_epoch = UINT32_MAX;
     kbx_voice_error_t e;
     uint32_t age = 0;
-    bool show = allowed && net_ws_last_error(&e, &age) && age < ERRCARD_MS;
+    /* A limit never becomes a blocking card, whatever path reached the display
+     * (net_ws.c does not publish one either): the turn stays held and the
+     * device keeps trying (D-2026-12-09-02 rule 2). */
+    bool show = allowed && net_ws_last_error(&e, &age) && age < ERRCARD_MS &&
+        !kbx_voice_error_holds_turn(e.kind);
     if (show) {
         char key[sizeof(s_shown)];
         snprintf(key, sizeof(key), "%d|%d|%s", (int)e.kind, e.http_status, e.code);

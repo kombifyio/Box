@@ -202,11 +202,19 @@ static bool s_retry_cold;     /* that ticket was refused: mint once more */
  * any answer does not end the turn. The Box opens a fresh session and
  * replays the whole turn from the FIFO, which retains sent frames until the
  * reply starts. Not after an answer or a tool call: a replay could repeat an
- * action. */
+ * action. A held limit (kbx_voice_error_holds_turn) is retried for as long as
+ * the turn lasts, with a growing spacing: a soft quota never refuses a
+ * spoken turn (D-2026-12-09-02 rule 2). */
 #define SESSION_RESTARTS_MAX 3U
+#define HELD_RETRY_MIN_US ((int64_t)1000 * 1000)  /* first held retry spacing */
+#define HELD_RETRY_MAX_US ((int64_t)8000 * 1000)  /* and its ceiling */
 static uint8_t s_restarts;            /* this request */
 static bool s_restart_pending;        /* an error frame asked for one */
 static char s_restart_why[40];
+/* The class of the failure that asked for the restart: an HTTP 429 whose code
+ * reads like a right (speechkit_preflight_denied) is a held limit, and the code
+ * alone would classify it as a right (a black-box class the server named). */
+static kbx_voice_error_kind_t s_restart_kind;
 static int64_t s_restart_at_us;       /* next open not before */
 static bool s_turn_acted;             /* a tool ran in this session attempt */
 
@@ -411,14 +419,21 @@ static bool tail_is_question(const char *t)
  * flag replaces the heuristic as soon as SpeechKit sends it. On the Companion
  * route the dialogue goes on for as long as the Companion asks back: the
  * stage budget (assist.max_followups) bounds only the plain route there, and
- * 0 (follow-ups off) still ends every request. It ends when the person stops
+ * 0 (follow-ups off) opens no stage by itself. It ends when the person stops
  * (Stop, wake word, "das war's"), the Companion stops asking or a stage hears
- * nothing for TALK_FOLLOWUP_NO_INPUT_US. */
+ * nothing for TALK_FOLLOWUP_NO_INPUT_US.
+ *
+ * A stage that heard the person always gets the next one: the budget and the
+ * safety cap bound the stages the box opens by itself, never a conversation
+ * the person is in (D-2026-12-09-02 rule 2 - no edge device throttles or
+ * refuses a spoken turn). The request's own deadline (assist.turn_max_s)
+ * stays the only bound. */
 static bool followup_wanted_locked(const char **why)
 {
+    const bool spoke = s_input_heard;
     bool companion_asks = s_session_agent && s_expects_reply == 1 && s_max_followups &&
-        s_stage < COMPANION_STAGES_MAX;
-    if (!s_followups_left && !companion_asks) return false;
+        (s_stage < COMPANION_STAGES_MAX || spoke);
+    if (!s_followups_left && !companion_asks && !spoke) return false;
     if (s_expects_reply >= 0) {
         *why = "server expects_reply";
         return s_expects_reply == 1;
@@ -594,6 +609,16 @@ static void cancel_request(void)
  * shown on the display until the next tap. Never contains credentials. */
 static void publish_error_locked(const kbx_voice_error_t *e)
 {
+    /* A limit is not a refusal (D-2026-12-09-02 rule 2): quota, budget, rate and
+     * concurrent-conversation limits exist server-side only, are validated after
+     * the answer and are never an edge card. The log keeps the server's class and
+     * code; the display keeps the turn, which the FIFO still holds. */
+    if (kbx_voice_error_holds_turn(e->kind)) {
+        ESP_LOGI(TAG, "limit held, not a refusal: kind=%s http=%d code=%s reason=%s",
+                 kbx_voice_error_name(e->kind), e->http_status, e->code,
+                 e->reason[0] ? e->reason : "-");
+        return;
+    }
     if (s_error.kind != KBX_VOICE_ERR_NONE && s_error_revision == s_revision) return;
     s_error = *e;
     s_error_us = esp_timer_get_time();
@@ -632,8 +657,15 @@ static void publish_server_error_locked(const char *code, const cJSON *message, 
  * change is never replayed (its server says so). */
 static bool restart_allowed_kind_locked(const char *code, kbx_voice_error_kind_t kind)
 {
+    /* The restart budget bounds the faults a fresh session may change; a held
+     * limit is not one of them: it is retried until the request's own deadline
+     * ends the turn, because the device never refuses a spoken turn on a soft
+     * quota or a concurrent-conversation limit (D-2026-12-09-02 rule 2). The
+     * attempt spacing still grows (restart_session), so the authority is never
+     * hammered. An answer or a tool call stays final: a replay would repeat it. */
+    const bool held = kbx_voice_error_holds_turn(kind);
     if (!s_requested || s_output_seen || s_reply_started || s_reply_done || s_turn_acted ||
-        s_wake_rejected || s_restarts >= SESSION_RESTARTS_MAX)
+        s_wake_rejected || (!held && s_restarts >= SESSION_RESTARTS_MAX))
         return false;
     if (code && strstr(code, "conversation_control")) return false;
     switch (kind) {
@@ -1314,6 +1346,11 @@ static void discard_prepared(const char *why)
     s_prepared_history[0] = '\0';
 }
 
+/* Spacing between background preparation attempts (history prefetch, prepared
+ * session, pre-dial). It gates warm_tick's own work and nothing else: a tap or
+ * a wake word never waits for it and is never refused by it (acquire_session
+ * mints at once), so the Box keeps no self-throttle on a spoken turn
+ * (D-2026-12-09-02 rule 2). */
 static void warm_backoff(void)
 {
     int64_t delay = WARM_RETRY_MIN_US << (s_warm_failures < 5 ? s_warm_failures : 5);
@@ -1608,6 +1645,8 @@ static void handle_ws_text(const char *buf, size_t length)
             bool no_effect = !strcmp(code, "conversation_control_busy") ||
                 !strcmp(code, "conversation_control_unsupported");
             const cJSON *jclass = cJSON_GetObjectItemCaseSensitive(root, "class");
+            kbx_voice_error_t served;
+            kbx_voice_error_set_served(&served, code, cJSON_IsString(jclass) ? jclass->valuestring : NULL);
             if (s_mode_pending && no_effect) {
                 reject_pending_mode(code);
             } else if (restart_allowed_locked(code, cJSON_IsString(jclass) ? jclass->valuestring : NULL)) {
@@ -1617,7 +1656,32 @@ static void handle_ws_text(const char *buf, size_t length)
                 if (cJSON_IsString(jm) && jm->valuestring[0])
                     ESP_LOGW(TAG, "server error text (log only): %.120s", jm->valuestring);
                 s_restart_pending = true;
+                s_restart_kind = served.kind;
                 strlcpy(s_restart_why, code, sizeof(s_restart_why));
+            } else if (kbx_voice_error_holds_turn(served.kind)) {
+                /* A limit is not a refusal (D-2026-12-09-02 rule 2): nothing is
+                 * shown and no card ends anything. */
+                if (s_reply_started || s_output_seen) {
+                    /* The limit arrived after the answer started: this reply is
+                     * over, the conversation is not. The ordinary after-reply
+                     * path keeps the listening window, so the person can simply
+                     * keep talking. */
+                    ESP_LOGW(TAG, "limit held after the answer started (code=%s); the reply ends, "
+                             "the conversation stays", code);
+                    /* Qualified EOF: play even a short queued tail, so
+                     * audio_play_agent_idle() becomes true and the after-reply
+                     * path can open the listening window. */
+                    audio_play_agent_complete();
+                    s_reply_done = true;
+                    s_uplink_stopped = true;
+                    s_reply_deadline_us = 0;
+                    s_no_input_deadline_us = 0;
+                } else {
+                    /* Nothing was answered and this attempt cannot be replayed
+                     * (a tool ran, the candidate was rejected): keep the turn and
+                     * let the session, the retry or the request's deadline decide. */
+                    ESP_LOGW(TAG, "limit held before the answer (code=%s); no card, the turn stays", code);
+                }
             } else {
                 publish_server_error_locked(code, cJSON_GetObjectItemCaseSensitive(root, "message"),
                                             jclass);
@@ -2384,7 +2448,7 @@ static void send_pending_mode(void)
  * any answer (restart_allowed_locked). The socket and the server session go;
  * capture, the FIFO (rewound to the turn's first frame) and the display stay,
  * and the next open mints a fresh session that hears the whole turn. */
-static void restart_session(const char *why)
+static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
 {
     if (s_client_lock) xSemaphoreTake(s_client_lock, portMAX_DELAY);
     if (s_client) {
@@ -2408,7 +2472,24 @@ static void restart_session(const char *why)
     int64_t now = esp_timer_get_time();
     ++s_restarts;
     s_restart_pending = false;
-    s_restart_at_us = now + (s_restarts == 1 ? 250000 : 1000000);
+    s_restart_kind = KBX_VOICE_ERR_NONE;
+    /* A held limit backs off (1, 2, 4, then 8 s) so a soft quota is never
+     * hammered while the turn waits in the FIFO; every other attempt keeps the
+     * short spacing a fresh session needs. cause_kind is the class the failing
+     * attempt already knows (HTTP status, served class, reason); only when the
+     * caller has none is the code classified on its own. */
+    kbx_voice_error_t cause;
+    kbx_voice_error_set_served(&cause, why && why[0] ? why : "ws_closed", NULL);
+    if (cause_kind != KBX_VOICE_ERR_NONE) cause.kind = cause_kind;
+    const bool held = kbx_voice_error_holds_turn(cause.kind);
+    int64_t spacing = s_restarts == 1 ? INT64_C(250000) : INT64_C(1000000);
+    if (held) {
+        int shift = s_restarts - 1;
+        if (shift > 3) shift = 3;
+        spacing = HELD_RETRY_MIN_US << shift;
+        if (spacing > HELD_RETRY_MAX_US) spacing = HELD_RETRY_MAX_US;
+    }
+    s_restart_at_us = now + spacing;
     s_media_ready = false;
     s_turn_listened = false;
     s_ws_closed = false;
@@ -2425,7 +2506,11 @@ static void restart_session(const char *why)
     s_expects_reply = -1;
     s_reply_deadline_us = 0;
     s_no_input_deadline_us = 0;
-    s_request_deadline_us = now + TALK_STARTUP_US;
+    /* A held limit is retried for as long as this turn may run, so its retry
+     * must not push the turn's own deadline (assist.turn_max_s from the tap)
+     * forward: otherwise a permanent limit would retry silently forever. Any
+     * other attempt keeps the fresh 30 s startup window. */
+    s_request_deadline_us = held && s_t_tap ? s_t_tap + s_talk_max_us : now + TALK_STARTUP_US;
     s_uplink_blocked_since_us = 0;
     s_wake_rejected = s_wake_verified = false;
     s_mode_sent = false;
@@ -2720,7 +2805,7 @@ static void net_ws_task(void *arg)
                      * and the next pass mints again. */
                     xSemaphoreGive(s_lock);
                     memset(s_http_auth, 0, sizeof(s_http_auth));
-                    restart_session(open_code);
+                    restart_session(open_code, s_attempt_err.kind);
                     s_transport_idle = true;
                     continue;
                 }
@@ -2751,12 +2836,14 @@ static void net_ws_task(void *arg)
                 char why[sizeof(s_restart_why)];
                 strlcpy(why, s_restart_pending ? s_restart_why : (timeout ? "ws_timeout" : "ws_closed"),
                         sizeof(why));
+                const kbx_voice_error_kind_t cause_kind =
+                    s_restart_pending ? s_restart_kind : KBX_VOICE_ERR_NONE;
                 bool restart = !prepared_retry &&
                     (s_restart_pending || restart_allowed_locked(why, NULL));
                 if (!restart) s_restart_pending = false;
                 xSemaphoreGive(s_lock);
                 if (restart) {
-                    restart_session(why);
+                    restart_session(why, cause_kind);
                     continue;
                 }
             }
@@ -3051,6 +3138,7 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     memset(&s_error, 0, sizeof(s_error));
     s_restarts = 0;
     s_restart_pending = false;
+    s_restart_kind = KBX_VOICE_ERR_NONE;
     s_restart_at_us = 0;
     s_turn_acted = false;
     caption_reset();

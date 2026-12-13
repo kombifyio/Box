@@ -77,6 +77,7 @@ Companion wire format: `KBX <word>\n`.
 | `KBX remote off` / `KBX remote?` | Erase the key and stop the console / report state and request counters. |
 | `KBX aec on` / `off` / `type sr\|vc` / `?` | Echo cancellation against the codec loopback (RLCD 4.2 default on, `sr`); `?` shows mic, loopback and cleaned level of the last second. |
 | `KBX stop?` / `KBX duck <dB>` | Spoken "Stop" while a reply plays: hits and frames / ducking margin over the echo residue (0 = off). |
+| `KBX barge?` / `KBX barge coupling <dB>` | Voice barge-in without an echo canceller (round 1.85C): readiness, ducks, interrupts, refusals and the current coupling / the speaker-to-microphone loss of this box in its room until reboot ([voice-barge-in.md](voice-barge-in.md)). |
 | `KBX tdm?` / `KBX es7210 <reg> [value]` | Per-slot level of the TDM capture / read or write one ES7210 register (bring-up). |
 | `KBX bat?` / `KBX env?` / `KBX env offset <tenths>` | Battery voltage and level / room climate, temperature correction (humidity follows it). |
 | `KBX codec vol <0-100>` | ES8311 DAC volume until reboot (75 = 0 dB). |

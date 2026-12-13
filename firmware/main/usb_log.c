@@ -33,6 +33,7 @@
 #include "lan_pair.h"
 #include "touch.h"
 #include "aec_stage.h"
+#include "barge_in.h"
 #include "battery.h"
 #include "stop_word.h"
 #include "env_sensor.h"
@@ -1102,6 +1103,12 @@ void usb_log_exec_line(char *line)
         stop_word_set_duck_margin((float)atof(strstr(line, "duck") + 4));
     } else if (usb_log_line_command_is(line, "stop?")) {
         stop_word_log();
+    } else if (usb_log_line_command_is(line, "barge?")) {
+        barge_in_log();
+    } else if (usb_log_line_command_is(line, "barge coupling")) {
+        /* KBX barge coupling <dB>: speaker -> microphone loss of this box in its
+         * room (docs/voice-barge-in.md, bench calibration; until reboot). */
+        barge_in_set_coupling_db((float)atof(strstr(line, "coupling") + 8));
     } else if (usb_log_line_command_is(line, "shot")) {
         usb_log_shot_start();
     } else if (usb_log_line_command_is(line, "design")) {

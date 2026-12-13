@@ -1,7 +1,8 @@
-# Wake word engines (ESP-SR WakeNet, microWakeWord), the on-board stop word
-# and the candidate hand-off for server verification (two-stage wake word).
+# Wake word engines (ESP-SR WakeNet, microWakeWord), the on-board stop word,
+# voice barge-in where the board has no echo canceller (barge_in.c) and the
+# candidate hand-off for server verification (two-stage wake word).
 idf_component_register(
-    SRCS "wakeword.c" "wakeword_mww.cc" "stop_word.c"
+    SRCS "wakeword.c" "wakeword_mww.cc" "stop_word.c" "barge_in.c"
     INCLUDE_DIRS "include"
     LDFRAGMENTS "linker.lf"
     PRIV_REQUIRES kbx_audio kbx_core kbx_voice esp_timer nvs_flash
