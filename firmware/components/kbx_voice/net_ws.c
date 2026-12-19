@@ -354,8 +354,9 @@ static uint8_t s_max_followups = FOLLOWUPS_DEFAULT; /* setting, NVS kbx_assist *
 static const char *const k_voice_ids[NET_WS_VOICE_COUNT] = { "auto", "female", "male" };
 static volatile uint8_t s_voice_setting = NET_WS_VOICE_AUTO;
 /* assist.conversation (KBX assist conversation, NVS kbx_assist conv_v1,
- * default on): a tap or wake hit asks the Cloud session for conversation
- * mode, so the box keeps listening after a reply without a second gesture.
+ * default on): a tap opens the Voice Agent, so it asks the Cloud session for
+ * conversation mode and the box keeps listening after a reply. A wake word
+ * opens Assist: a quick answer, at most three rounds.
  * Persisted, so it survives a reboot; a server without conversation control
  * falls back to the one-shot turn it always did. */
 static volatile bool s_conversation_default = true;
@@ -369,6 +370,9 @@ static char s_out_tail[8];          /* last bytes of the agent's output text */
  * A candidate the server rejects ends the turn without an error card. */
 #define NET_WS_WAKE_PHRASE_MAX 24U
 static bool s_wake_turn;
+/* A candidate below the phrase's own cutoff: the box records, but it neither
+ * chimes nor says Listening until the server found the phrase. */
+static volatile bool s_wake_silent;
 static char s_wake_phrase[NET_WS_WAKE_PHRASE_MAX];
 static uint16_t s_wake_score_milli;
 static uint16_t s_wake_preroll_ms;
@@ -535,7 +539,8 @@ static void new_request_id(char *out, size_t capacity)
 }
 
 /* Caller holds state. The lifecycle worker sends this once, after Start's
- * listening acknowledgement. An uncertain result never starts capture. */
+ * listening acknowledgement. Without a confirmation the turn stays a single
+ * turn (reject_pending_mode). */
 static void queue_conversation_mode(bool initial)
 {
     new_request_id(s_mode_request_id, sizeof(s_mode_request_id));
@@ -599,6 +604,7 @@ static void cancel_request(void)
     cue_listen_end();
     s_media_ready = false;
     s_wake_turn = false;
+    s_wake_silent = false;
     ++s_revision;
     clear_pcm(false);
     kbx_voice_text_reset(&s_text);
@@ -617,6 +623,13 @@ static void publish_error_locked(const kbx_voice_error_t *e)
         ESP_LOGI(TAG, "limit held, not a refusal: kind=%s http=%d code=%s reason=%s",
                  kbx_voice_error_name(e->kind), e->http_status, e->code,
                  e->reason[0] ? e->reason : "-");
+        return;
+    }
+    /* Nobody was told that the box records a doubtful wake candidate, so its
+     * failure is nobody's error either. */
+    if (s_wake_silent) {
+        ESP_LOGI(TAG, "silent wake candidate failed: kind=%s http=%d code=%s",
+                 kbx_voice_error_name(e->kind), e->http_status, e->code);
         return;
     }
     if (s_error.kind != KBX_VOICE_ERR_NONE && s_error_revision == s_revision) return;
@@ -715,14 +728,14 @@ static void log_timing_locked(const char *result)
  * cancels; neither case grants follow-up capture. Caller holds state. */
 static void reject_pending_mode(const char *code)
 {
-    if (s_mode_initial) {
-        publish_locked(KBX_VOICE_ERR_UNKNOWN, 0, code);
-        cancel_request();
-        return;
-    }
-    strlcpy(s_last_mode_receipt, s_mode_request_id, sizeof(s_last_mode_receipt));
+    /* A refused, unconfirmed or late mode change only means that the box does
+     * not keep listening on its own. The spoken turn stays and is answered as
+     * a single turn; it never ends with an error card. The request is not sent
+     * again, and a receipt that still arrives switches the mode. */
+    ESP_LOGW(TAG, "conversation mode not granted (%s); the turn continues as a single turn", code);
     s_mode_pending = false;
     s_mode_sent = false;
+    s_mode_initial = false;
     s_mode_deadline_us = 0;
     s_mode_request_id[0] = '\0';
     s_no_input_deadline_us = esp_timer_get_time() + no_input_us();
@@ -758,7 +771,7 @@ static bool begin_capture_turn(void)
     }
     s_talk_active = true;
     s_capture_running = true;
-    cue_listen_start();
+    if (!s_wake_silent) cue_listen_start();
     s_capture_started = true;
     s_capture_revision = s_revision;
     s_input_complete = false;
@@ -782,8 +795,19 @@ static bool begin_capture_turn(void)
     downlink_reset();
     /* The microphone records into the PSRAM FIFO from this instant; nothing
      * said now is lost, so the display may say Listening right away. */
-    box_status_set(KBX_HOST_LISTENING);
+    if (!s_wake_silent) box_status_set(KBX_HOST_LISTENING);
     return true;
+}
+
+/* The server found the phrase, or it does not check candidates at all: from
+ * here on this is an ordinary turn, with its chime. Caller holds s_lock. */
+static void confirm_wake_locked(void)
+{
+    if (!s_wake_silent) return;
+    s_wake_silent = false;
+    if (!s_talk_active) return;
+    cue_listen_start();
+    box_status_set(KBX_HOST_LISTENING);
 }
 
 static void downlink_feed(const uint8_t *p, size_t n)
@@ -1603,11 +1627,12 @@ static void handle_ws_text(const char *buf, size_t length)
                 xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
                 s_t_buffered_ms = (uint32_t)s_pcm.count * 20U;
                 xSemaphoreGive(s_pcm_lock);
-                box_status_set(KBX_HOST_LISTENING);
+                if (!s_wake_silent) box_status_set(KBX_HOST_LISTENING);
             } else if (cJSON_IsString(js) && !strcmp(js->valuestring, "listening") &&
                        (!s_media_ready || !s_turn_listened)) {
                 /* Also after "verifying": the provider is connected now, so a
                  * pending mode request may go out. */
+                confirm_wake_locked();
                 s_media_ready = true;
                 s_turn_listened = true;
                 s_request_deadline_us = esp_timer_get_time() + s_talk_max_us;
@@ -1626,15 +1651,26 @@ static void handle_ws_text(const char *buf, size_t length)
                     s_mode_pending ? KBX_HOST_WAKE : KBX_HOST_THINKING);
             }
         } else if (strcmp(type, "wake_verified") == 0) {
-            /* The server matched the phrase: this is an ordinary turn now. */
+            /* The turn goes on. "matched" says whether the phrase was really
+             * there; only that teaches the detector (an older server omits it). */
             s_wake_verified = true;
-            wakeword_note_verdict(true);
+            confirm_wake_locked();
+            wakeword_note_verdict(!cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "matched")));
             ESP_LOGI(TAG, "wake candidate verified by the server: %d ms after the hit",
                      (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
         } else if (strcmp(type, "wake_rejected") == 0) {
             /* Expected outcome of a low on-device cutoff: the phrase did not
-             * match. The turn ends without an error card. */
-            s_wake_rejected = true;
+             * match and the turn ends unnoticed. A tap during the check made it
+             * an ordinary turn: the closing session is then replaced by one
+             * that hears the turn again (restart_session). */
+            if (s_wake_silent) {
+                s_wake_rejected = true;
+            } else if (s_requested) {
+                s_wake_turn = false;
+                s_restart_pending = true;
+                s_restart_kind = KBX_VOICE_ERR_NONE;
+                strlcpy(s_restart_why, "wake_tapped", sizeof(s_restart_why));
+            }
             wakeword_note_verdict(false);
             ESP_LOGI(TAG, "wake candidate rejected by the server: %d ms after the hit",
                      (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
@@ -1642,13 +1678,13 @@ static void handle_ws_text(const char *buf, size_t length)
             const cJSON *jc = cJSON_GetObjectItemCaseSensitive(root, "code");
             const char *code = cJSON_IsString(jc) ? jc->valuestring : "server_error";
             ESP_LOGW(TAG, "server-error code=%s", code);
-            bool no_effect = !strcmp(code, "conversation_control_busy") ||
-                !strcmp(code, "conversation_control_unsupported");
+            bool mode_error = strstr(code, "conversation_control") != NULL;
             const cJSON *jclass = cJSON_GetObjectItemCaseSensitive(root, "class");
             kbx_voice_error_t served;
             kbx_voice_error_set_served(&served, code, cJSON_IsString(jclass) ? jclass->valuestring : NULL);
-            if (s_mode_pending && no_effect) {
-                reject_pending_mode(code);
+            if (mode_error) {
+                if (s_mode_pending) reject_pending_mode(code);
+                else ESP_LOGW(TAG, "conversation mode error without a pending request");
             } else if (restart_allowed_locked(code, cJSON_IsString(jclass) ? jclass->valuestring : NULL)) {
                 /* No card: the lifecycle task opens a new session and replays
                  * the turn (restart_session). */
@@ -1814,7 +1850,8 @@ static void handle_ws_text(const char *buf, size_t length)
          * cannot stop a fresh capture that has heard nothing yet. */
         bool input_turn_over = (phases & KBX_VOICE_TURN_END) &&
             (s_input_heard || s_input_final_received);
-        if ((input_turn_over || (phases & KBX_VOICE_SESSION_END)) && !s_uplink_stopped) {
+        /* A pending restart replays this capture in the next session. */
+        if ((input_turn_over || (phases & KBX_VOICE_SESSION_END)) && !s_uplink_stopped && !s_restart_pending) {
             s_uplink_stopped = true;
             if (s_talk_active) {
                 s_talk_active = false;
@@ -1889,8 +1926,9 @@ static int build_start_locked(char *start_frame, size_t capacity)
     wake_block[0] = '\0';
     if (s_wake_turn && s_wake_phrase[0]) {
         snprintf(wake_block, sizeof(wake_block),
-            ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u}",
-            s_wake_phrase, (double)s_wake_score_milli / 1000.0, (unsigned)s_wake_preroll_ms);
+            ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u%s}",
+            s_wake_phrase, (double)s_wake_score_milli / 1000.0, (unsigned)s_wake_preroll_ms,
+            s_wake_silent ? ",\"silent\":true" : "");
     }
     ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s)", loc,
              voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
@@ -2001,8 +2039,10 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             s_close_code = code ? code : 1005;
             if (!s_predial && s_requested) {
                 s_uplink_stopped = true;
-                s_talk_active = false;
-                cue_listen_end();
+                if (!s_restart_pending) {
+                    s_talk_active = false;
+                    cue_listen_end();
+                }
                 if (code == 1000) s_session_end_seen = true;
                 s_ws_closed = true;
             }
@@ -2436,10 +2476,8 @@ static void send_pending_mode(void)
     bool ok = !send || esp_websocket_client_send_text(client, frame, length,
         pdMS_TO_TICKS(500)) == length;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!ok && s_requested && s_mode_pending && revision == s_revision) {
-        publish_locked(KBX_VOICE_ERR_SERVICE, 0, "mode_send");
-        cancel_request();
-    }
+    if (!ok && s_requested && s_mode_pending && revision == s_revision)
+        reject_pending_mode("mode_send");
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_client_lock);
 }
@@ -2524,6 +2562,9 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
     ESP_LOGW(TAG, "session restart %u/%u after %s: the new session hears the turn again "
              "(%u ms replayed, %u ms queued)", (unsigned)s_restarts, (unsigned)SESSION_RESTARTS_MAX,
              why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U));
+    /* The phrase cannot be checked right away: take it as meant for the box
+     * rather than lose what is being said. */
+    confirm_wake_locked();
     if (box_status_get(NULL) != KBX_HOST_LISTENING) box_status_set(KBX_HOST_WAKE);
     xSemaphoreGive(s_lock);
 }
@@ -2756,11 +2797,14 @@ static void net_ws_task(void *arg)
         bool cloud = kbx_cloud_server(s_url);
         int64_t now = esp_timer_get_time();
         bool startup_late = now >= s_request_deadline_us && !s_media_ready;
-        bool mode_late = s_mode_deadline_us && now >= s_mode_deadline_us;
+        /* A late confirmation costs the open conversation, not the turn. While
+         * the session still opens, the request deadline below decides. */
+        if (s_requested && s_mode_pending && s_mode_sent && s_mode_deadline_us && now >= s_mode_deadline_us)
+            reject_pending_mode("mode_timeout");
         bool silent = s_no_input_deadline_us && !s_input_heard && !s_reply_started &&
             !s_reply_done && now >= s_no_input_deadline_us;
         bool reply_late = s_reply_deadline_us && now >= s_reply_deadline_us;
-        if (s_requested && (!available || now >= s_request_deadline_us || mode_late || silent ||
+        if (s_requested && (!available || now >= s_request_deadline_us || silent ||
             reply_late)) {
             ESP_LOGI(TAG, "talk request ended (deadline or unavailable)");
             /* Owner actions (mute, agent off, OTA) and silence are not errors. */
@@ -2770,7 +2814,6 @@ static void net_ws_task(void *arg)
                 publish_locked(KBX_VOICE_ERR_SIGNIN, 0, "signed_out");
             } else if (available) {
                 if (startup_late) publish_locked(KBX_VOICE_ERR_SERVICE, 0, "connect_timeout");
-                else if (mode_late) publish_locked(KBX_VOICE_ERR_SERVICE, 0, "mode_timeout");
                 else if (reply_late) publish_locked(KBX_VOICE_ERR_SERVICE, 0, "reply_timeout");
             }
             cancel_request();
@@ -3116,7 +3159,9 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     s_uplink_blocked_since_us = 0;
     s_close_code = 0;
     int64_t tap = esp_timer_get_time();
+    s_wake_silent = wake && wake->silent;
     if (!begin_capture_turn()) {
+        s_wake_silent = false;
         control_unlock();
         return false;
     }
@@ -3128,6 +3173,7 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
         s_capture_running = false;
         s_capture_started = false;
         s_talk_active = false;
+        s_wake_silent = false;
         cue_listen_end();
         clear_pcm(false);
         box_status_set(KBX_HOST_IDLE);
@@ -3191,16 +3237,20 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     s_retry_cold = false;
     s_requested = true;
     s_conversation = false;
-    /* assist.conversation (default on): every tap and wake hit asks for the
-     * governed conversation mode, so the box keeps listening after its reply
-     * without a second gesture. Only the Cloud session has the control; a
-     * plain server keeps the one-shot turn.
+    /* assist.conversation (default on): a tap asks for the governed
+     * conversation mode, so the box keeps listening after its reply without a
+     * second gesture. A wake word starts Assist, which answers and stops; the
+     * person can still ask for a conversation in words. Only the Cloud session
+     * has the control; a plain server keeps the one-shot turn.
      * A bound phrase states its own entry mode (ai-platform-ojx2): "oneshot"
      * answers and stops, "conversation" keeps the assistant's floor. The
      * binding decides, not the default. */
-    bool wants_conversation = conversation || (s_conversation_default && kbx_cloud_server(s_url));
+    bool wants_conversation = conversation || (wake && wake->conversation) ||
+        (s_conversation_default && !wake_mute_epoch && kbx_cloud_server(s_url));
     if (s_turn_bound) wants_conversation = s_turn_conversation;
-    if (wants_conversation)
+    /* Only a Cloud session answers the request; elsewhere it would hold the
+     * uplink until the request deadline. */
+    if (wants_conversation && kbx_cloud_server(s_url))
         queue_conversation_mode(true);
     control_unlock();
     xTaskNotifyGive(s_talk_task);
@@ -3229,10 +3279,12 @@ bool net_ws_talk_barge_in(uint32_t mute_epoch, const net_ws_wake_t *wake)
 {
     if (mute_epoch == 0) return false;
     /* Stop the reply at once, then take the next turn as soon as the
-     * session teardown leaves the transport idle (bounded). */
+     * session teardown leaves the transport idle (bounded). An interrupted
+     * conversation goes on as one. */
+    const bool conversation = net_ws_conversation_active();
     net_ws_talk_cancel();
     for (int i = 0; i < 40; ++i) {
-        if (start_talk_request(false, mute_epoch, wake)) return true;
+        if (start_talk_request(conversation, mute_epoch, wake)) return true;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     return false;
@@ -3241,6 +3293,7 @@ bool net_ws_talk_barge_in(uint32_t mute_epoch, const net_ws_wake_t *wake)
 bool net_ws_talk_toggle(void)
 {
     if (!s_lock) return false;
+    if (net_ws_wake_confirm()) return true;
     control_lock();
     if (s_requested && (s_conversation || s_mode_pending)) {
         cancel_request();
@@ -3274,9 +3327,25 @@ bool net_ws_talk_toggle(void)
     return start_talk_request(false, 0, NULL);
 }
 
+bool net_ws_wake_checking(void)
+{
+    return s_requested && s_wake_silent;
+}
+
+bool net_ws_wake_confirm(void)
+{
+    if (!s_lock) return false;
+    control_lock();
+    const bool checking = s_requested && s_wake_silent;
+    if (checking) confirm_wake_locked();
+    control_unlock();
+    return checking;
+}
+
 bool net_ws_conversation_start(void)
 {
     if (!s_lock) return false;
+    (void)net_ws_wake_confirm();
     control_lock();
     if (!kbx_cloud_server(s_url)) {
         /* The plain voice agent keeps the dialogue itself; a conversation

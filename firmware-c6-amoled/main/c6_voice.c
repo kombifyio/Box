@@ -93,6 +93,9 @@ static volatile uint32_t s_capture_drops;
 static c6_adpcm_t s_enc, s_dec;
 static uint8_t s_adpcm[ADPCM_FRAME];
 static volatile bool s_wake_turn;
+/* A candidate below the phrase's own cutoff: the device records, but the
+ * display stays idle until the server found the phrase or the person taps. */
+static volatile bool s_wake_silent, s_wake_tapped;
 static char s_wake_phrase[24];
 static float s_wake_score;
 static volatile bool s_verifying, s_wake_rejected, s_wake_verified;
@@ -550,7 +553,6 @@ static void handle_text(const char *buf, size_t length)
             memcpy(s_switch_utt, sw.utterance, strlen(sw.utterance) + 1U);
             wipe(&sw, sizeof(sw));
             ESP_LOGI(TAG, "route switch to the Companion");
-            s_conversation = false;
             s_accept_downlink = false;
             s_switch_shown = true;
             s_switch_pending = true;
@@ -576,6 +578,7 @@ static void handle_text(const char *buf, size_t length)
     } else if (!strcmp(type, "wake_verified")) {
         s_verify_ms = (int)((esp_timer_get_time() - s_verifying_us) / 1000);
         s_wake_verified = true;
+        s_wake_silent = false;
         ESP_LOGI(TAG, "wake word verified by the server: %d ms after the pre-roll request, %d ms after the hit",
                  s_verify_ms, (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
     } else if (!strcmp(type, "wake_rejected")) {
@@ -586,6 +589,7 @@ static void handle_text(const char *buf, size_t length)
     } else if (!strcmp(type, "state") && cJSON_IsString(js) && !strcmp(js->valuestring, "listening")) {
         s_listening = true;
         s_turn_listened = true;
+        s_wake_silent = false;   /* a server without the check listens at once */
     } else if (!strcmp(type, "error")) {
         const cJSON *jc = cJSON_GetObjectItemCaseSensitive(root, "code");
         const char *code = cJSON_IsString(jc) ? jc->valuestring : "server_error";
@@ -638,15 +642,17 @@ static void ws_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "ws dial %d ms (%s)", (int)((esp_timer_get_time() - s_ws_dial_us) / 1000),
                  s_ws_ticket ? "resumed" : "full handshake");
         tls_ticket_save();
-        char start[320];
-        char wake[96] = "";
+        char start[384];
+        char wake[128] = "";
         if (s_wake_turn && !s_agent_turn)
-            snprintf(wake, sizeof(wake), ",\"wake\":{\"phrase\":\"%s\",\"score\":%.2f,\"preroll_ms\":%d}",
-                     s_wake_phrase, (double)s_wake_score, PREROLL_FRAMES * 20);
+            snprintf(wake, sizeof(wake), ",\"wake\":{\"phrase\":\"%s\",\"score\":%.2f,\"preroll_ms\":%d%s}",
+                     s_wake_phrase, (double)s_wake_score, PREROLL_FRAMES * 20,
+                     s_wake_silent ? ",\"silent\":true" : "");
         /* The quick session opts into the front door (spoken mode commands and
          * Companion requests, answered with receipts; an older server ignores
          * it); the Companion session is a registered agent with its own control. */
         const char *door = s_agent_turn ? ",\"conversation_control\":{\"version\":1,\"mode\":\"oneshot\"}" :
+            s_conversation ? ",\"front_door\":{\"version\":1,\"routes\":[\"agent\"],\"mode\":\"conversation\"}" :
             ",\"front_door\":{\"version\":1,\"routes\":[\"agent\"]}";
         snprintf(start, sizeof(start),
                  "{\"type\":\"start\",\"media_transport\":\"websocket\",\"locale\":\"%s\","
@@ -1024,7 +1030,8 @@ static bool run_stage(unsigned stage)
     uint32_t frames = 0;
     bool silent = false;
     for (;;) {
-        if (!listening_shown && (s_wake_verified || s_wake_rejected)) {
+        if (s_wake_rejected) break;
+        if (!listening_shown && s_wake_verified) {
             set_state(C6_VOICE_LISTENING);
             listening_shown = true;
         }
@@ -1057,6 +1064,7 @@ static bool run_stage(unsigned stage)
     ESP_LOGI(TAG, "uplink %u frames (heard=%d final=%d, %u dropped)", (unsigned)frames, s_input_heard,
              s_input_final, (unsigned)s_capture_drops);
     if (s_switch_pending) return false;   /* run_turn hands the turn to the Companion */
+    if (s_wake_rejected) return false;
     if (silent) {
         /* Silence after a follow-up prompt just ends the conversation. */
         if (!stage) fail(KBX_VOICE_ERR_NONE, 0, "no_speech");
@@ -1139,6 +1147,10 @@ static bool run_companion(void)
 static void run_turn(void)
 {
     reset_turn_state();
+    /* A tap opens the Voice Agent: the box listens again after every reply
+     * until the person ends it, stays silent or taps. A wake word opens
+     * Assist: a quick answer, at most three rounds. */
+    s_conversation = !s_wake_turn;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_caption[0] = 0;
     s_caption_seq++;
@@ -1189,6 +1201,12 @@ static void run_turn(void)
 
 done:
     s_switch_shown = false;
+    /* From here on a tap asks for a turn of its own. */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool unseen = s_wake_silent;       /* a candidate nobody was shown */
+    const bool tapped = s_wake_tapped;
+    s_wake_silent = s_wake_tapped = false;
+    xSemaphoreGive(s_lock);
     capture_stop();
     c6_audio_mic_close();
     s_inject = NULL;   /* the test stream lives for one conversation */
@@ -1199,7 +1217,7 @@ done:
     }
     delete_session();
     free_auth();
-    take_tap();
+    const bool tapped_late = take_tap();
     ESP_LOGI(TAG, "turn end after %d ms (heap %u)", (int)((esp_timer_get_time() - t0) / 1000),
              (unsigned)esp_get_free_heap_size());
     /* s_ws_open is already cleared by ws_close(); the first version of this
@@ -1223,12 +1241,23 @@ done:
     }
     /* A rejected candidate is the expected outcome of a low device cutoff:
      * back to idle without an error. */
-    bool show_error = s_has_err && strcmp(s_err.code, "cancelled") != 0 && !s_wake_rejected;
+    bool show_error = s_has_err && strcmp(s_err.code, "cancelled") != 0 && !s_wake_rejected && !unseen;
     if (s_wake_turn) {
         c6_sd_wake_end(s_wake_rejected ? "rejected" : s_wake_verified ? "accepted" : s_verifying ? "failed" : s_has_err ? "failed" : "local",
                        s_verify_ms);
     }
+    bool again = (s_wake_rejected && tapped) || (unseen && (tapped || tapped_late));
     s_wake_turn = false;
+    if (again) {
+        /* Tapped while the server looked for the phrase: the person wants to
+         * talk, so the rejected candidate makes room for an ordinary turn. */
+        ESP_LOGI(TAG, "tapped during the wake check: starting an ordinary turn");
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_tap = true;
+        xSemaphoreGive(s_lock);
+        xTaskNotifyGive(s_task);
+        return;
+    }
     if (show_error) {
         set_state(C6_VOICE_ERROR);
         for (int i = 0; i < ERROR_SHOW_MS / 50; ++i) {
@@ -1356,7 +1385,12 @@ bool c6_voice_server_verifies(void)
     return s_server_verifies;
 }
 
-void c6_voice_wake(const char *phrase, float score)
+bool c6_voice_wake_checking(void)
+{
+    return s_wake_silent;
+}
+
+void c6_voice_wake(const char *phrase, float score, bool silent)
 {
     if (!s_task) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -1365,6 +1399,8 @@ void c6_voice_wake(const char *phrase, float score)
         s_wake_score = score;
         s_wake_t0_us = esp_timer_get_time();
         s_wake_turn = true;
+        s_wake_silent = silent;
+        s_wake_tapped = false;
     }
     /* Leave idle at once so the wake engine stops reading the microphone
      * before the turn's capture starts. */
@@ -1380,9 +1416,16 @@ void c6_voice_tap(void)
 {
     if (!s_task) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_tap = true;
+    /* A tap while the server still looks for the phrase confirms the turn. */
+    bool confirmed = s_wake_silent;
+    if (confirmed) {
+        s_wake_silent = false;
+        s_wake_tapped = true;
+    } else {
+        s_tap = true;
+    }
     xSemaphoreGive(s_lock);
-    xTaskNotifyGive(s_task);
+    if (!confirmed) xTaskNotifyGive(s_task);
 }
 
 c6_voice_state_t c6_voice_state(void)

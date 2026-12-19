@@ -1158,6 +1158,9 @@ static void detector_task(void *arg)
              * Box chimed for; on 2026-12-09 the owner's own wake words scored
              * 0.50-0.64, far below the confident bar. */
             const net_ws_wake_t *cand = candidate ? &wake : NULL;
+            /* Nobody should notice a candidate before the server found the
+             * phrase. During a reply the stopped playback already shows it. */
+            wake.silent = candidate && !barge;
             if (barge && candidate)
                 ESP_LOGI(TAG, "wake: candidate %.3f barges in during the reply", (double)mean);
             started = barge ? net_ws_talk_barge_in(frame.mute_epoch, cand)

@@ -100,6 +100,7 @@ bool net_ws_tool_activity(char *name, size_t capacity)
 }
 bool net_ws_conversation_start(void) { return true; }
 bool net_ws_conversation_active(void) { return g_conversation; }
+bool net_ws_wake_checking(void) { return false; }
 bool net_ws_request_active(void) { return false; }
 void audio_cue_play(audio_cue_t cue) { (void)cue; }
 /* Feed popup (feed_popup.h): the preview posts none. */

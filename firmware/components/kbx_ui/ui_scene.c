@@ -562,12 +562,13 @@ static void scene_timer_cb(lv_timer_t *timer)
     bool host_active = host != KBX_HOST_IDLE && host_age < 30000;
     if (host == KBX_HOST_DONE && host_age > 2500) host_active = false;
     const bool connecting = net_ws_talk_connecting();
-    const bool conversation = net_ws_conversation_active();
-    const bool local_listen = net_ws_talk_active() && !connecting && net_ws_is_connected();
+    const bool checking = net_ws_wake_checking();
+    const bool conversation = net_ws_conversation_active() && !checking;
+    const bool local_listen = net_ws_talk_active() && !checking && !connecting && net_ws_is_connected();
     const bool muted = audio_local_mute();
 
     /* talk tip counter: a talk that actually started counts as one use */
-    bool talking = net_ws_talk_active();
+    bool talking = net_ws_talk_active() && !checking;
     if (talking && !s_was_talking && s_talk_uses < TALK_TIP_USES) s_talk_uses++;
     s_was_talking = talking;
 

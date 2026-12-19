@@ -329,7 +329,7 @@ static bool usb_log_handle_wake_command(const char *line)
                  net_ws_turn_max_seconds());
     } else if (usb_log_line_command_is(line, "assist conversation")) {
         /* KBX assist conversation on|off: conversation mode as the default of
-         * every tap and wake hit (assist.conversation). Device-local until the
+         * every tap (assist.conversation; a wake word starts Assist). Device-local until the
          * account document carries the field (connect-edge-device.v1). */
         const char *p = strstr(line, "conversation");
         if (p && (strstr(p, " off") || strstr(p, " on"))) {

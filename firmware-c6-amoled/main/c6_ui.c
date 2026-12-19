@@ -879,7 +879,7 @@ static void tick_cb(lv_timer_t *t)
 {
     (void)t;
     const strings_t *s = S();
-    c6_voice_state_t vs = c6_voice_state();
+    c6_voice_state_t vs = c6_voice_wake_checking() ? C6_VOICE_IDLE : c6_voice_state();
     cloud_auth_status_t st;
     cloud_auth_get_status(&st);
     bool wifi = net_wifi_is_connected(NULL, 0);

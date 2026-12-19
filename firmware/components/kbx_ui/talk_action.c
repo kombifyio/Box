@@ -25,6 +25,10 @@ static void stop_playback(void)
 
 void talk_action_tap(void)
 {
+    if (net_ws_wake_confirm()) {
+        ESP_LOGI(TAG, "tap -> talk start (wake word candidate)");
+        return;
+    }
     /* Conversation cancellation applies even between spoken turns. */
     if (net_ws_conversation_active()) {
         stop_playback();

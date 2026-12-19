@@ -28,7 +28,8 @@
  *     the budget never refuses or ends a spoken turn (D-2026-12-09-02 rule 2).
  *   - assist.conversation (bool, optional, default on) and assist.turn_max_s
  *     (integer 30-3600, optional, default 120): conversation mode as the
- *     default of every tap and wake hit (KBX assist conversation) and how
+ *     default of every tap (KBX assist conversation; a wake word starts
+ *     Assist) and how
  *     long one request may run (KBX assist turnmax). Both are applied and
  *     reported when a document carries them, but the account contract
  *     (platform/standards/connect/connect-edge-device.v1.schema.json, Gateway

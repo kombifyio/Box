@@ -212,7 +212,8 @@ static void wake_task(void *arg)
              * the words right after the phrase are kept. */
             s_mic = false;
             s_listening = false;
-            c6_voice_wake(K[s_phrase].id, mean);
+            const float sure = s_manifest_override > 0 ? s_manifest_override : K[s_phrase].cutoff;
+            c6_voice_wake(K[s_phrase].id, mean, s_low_cutoff && mean < sure);
         }
     }
 }

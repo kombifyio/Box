@@ -111,14 +111,17 @@ bool net_ws_talk_start(void);
  * Two-stage wake word: where the server verifies candidates
  * (net_ws_wake_verifies) the detector runs a low candidate cutoff and hands
  * the pre-roll of the phrase through with the hit. The start frame then
- * carries {\"wake\":{phrase,score,preroll_ms}} and the pre-roll enters the
- * uplink FIFO ahead of the live capture, so the server transcribes the
- * phrase itself. A rejected candidate ends the session quietly. */
+ * carries {\"wake\":{phrase,score,preroll_ms,silent}} and the pre-roll enters
+ * the uplink FIFO ahead of the live capture, so the server transcribes the
+ * phrase itself. With silent set the box records at once but chimes only when
+ * the server found the phrase; without it the session ends unnoticed. */
 typedef struct {
     const char *phrase;      /* wakeword_phrase_id() of the candidate */
     float score;             /* detector confidence (0 when the engine has none) */
     const int16_t *preroll;  /* 16 kHz S16LE mono, oldest first, 20 ms frames */
     size_t preroll_frames;
+    bool silent;             /* no chime and no Listening before the verdict */
+    bool conversation;       /* the turn continues an interrupted conversation */
 } net_ws_wake_t;
 
 bool net_ws_talk_start_for_wakeword(uint32_t mute_epoch, const net_ws_wake_t *wake);
@@ -129,6 +132,10 @@ bool net_ws_wake_verifies(void);
  * then start a new listening turn; waits up to 2 s for the teardown. */
 bool net_ws_talk_barge_in(uint32_t mute_epoch, const net_ws_wake_t *wake);
 bool net_ws_talk_toggle(void);
+/* A silent candidate is being checked: screens stay as they were. A tap
+ * meanwhile confirms it (true) and the turn goes on as if tapped. */
+bool net_ws_wake_checking(void);
+bool net_ws_wake_confirm(void);
 /* Queue explicit conversation entry, also usable during a one-shot request.
  * Only the server's scoped acknowledgement enables it. active includes a
  * pending request so tapping Stop can cancel it. No mode survives teardown. */
@@ -163,10 +170,11 @@ bool net_ws_warm_ready(void);
  * default 3), persisted. */
 esp_err_t net_ws_set_max_followups(unsigned n);
 unsigned net_ws_max_followups(void);
-/* Conversation mode as the default of every tap and wake hit (assist.conversation,
- * default on), persisted: the Cloud session is asked for the governed
- * conversation mode, so the box keeps listening after a reply. A plain server
- * without the control keeps the one-shot turn. */
+/* Conversation mode as the default of every tap (assist.conversation, default
+ * on), persisted: the Cloud session is asked for the governed conversation
+ * mode, so the box keeps listening after a reply. A wake word starts Assist
+ * (single answers). A plain server without the control keeps the one-shot
+ * turn. */
 esp_err_t net_ws_set_conversation_default(bool on);
 bool net_ws_conversation_default(void);
 /* How long one request may run before it ends (assist.turn_max_s, 30-3600 s,

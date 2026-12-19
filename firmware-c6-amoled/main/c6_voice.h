@@ -32,8 +32,12 @@ esp_err_t c6_voice_init(void);
 void c6_voice_tap(void);
 /* Wake word hit: start a turn if idle (never toggles or cancels). phrase is
  * the device phrase id and score the detector's window mean; both go to the
- * server's second-stage check. */
-void c6_voice_wake(const char *phrase, float score);
+ * server's second-stage check. A silent candidate keeps the display idle until
+ * the server found the phrase. */
+void c6_voice_wake(const char *phrase, float score, bool silent);
+/* A silent candidate is being checked: the display stays idle. A tap
+ * meanwhile confirms the turn. */
+bool c6_voice_wake_checking(void);
 /* True once a wake turn met a server that verifies wake words; the engine
  * then nominates candidates at its lower cutoff. */
 bool c6_voice_server_verifies(void);

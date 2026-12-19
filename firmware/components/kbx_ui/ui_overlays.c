@@ -328,7 +328,7 @@ static void on_wake_phrase_clicked(lv_event_t *e)
 static void on_talk_clicked(lv_event_t *e)
 {
     (void)e;
-    if (net_ws_conversation_active()) {
+    if (net_ws_conversation_active() && !net_ws_wake_checking()) {
         net_ws_talk_cancel();
     } else if (net_ws_conversation_start()) {
         s_panel_open = false;
@@ -665,7 +665,8 @@ static const char *feed_symbol(const char *kind)
 static void feed_tick(int64_t now)
 {
     if (feed_popup_take(&s_feed_seq, &s_feed)) s_feed_pending = true;
-    const bool talking = net_ws_conversation_active() || net_ws_talk_active() || net_ws_request_active();
+    const bool talking = !net_ws_wake_checking() &&
+        (net_ws_conversation_active() || net_ws_talk_active() || net_ws_request_active());
     const bool covered = s_progress > 0 || s_pair_open || s_update_open || ui_lan_pair_is_visible();
     if (s_feed_open && (talking || covered || now >= s_feed_until)) s_feed_open = false;
     /* A newer item replaces the one on screen. */
@@ -984,7 +985,7 @@ static void overlays_timer_cb(lv_timer_t *t)
             s_wake_shown = wake;
         }
         /* Stop stays available through listening, thinking and playback. */
-        int talk = net_ws_conversation_active() ? 2 :
+        int talk = net_ws_conversation_active() && !net_ws_wake_checking() ? 2 :
             ((net_ws_talk_active() || net_ws_ready_for_talk() || net_ws_is_connected()) ? 1 : 0);
         if (talk != s_talk_shown) {
             kbx_button_set_kind(s_talk_btn, s_talk_lbl, talk == 2 ? KBX_BTN_PRIMARY : KBX_BTN_TINT);

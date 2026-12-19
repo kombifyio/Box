@@ -107,6 +107,7 @@ static void preroll_drain(audio_observer_t *obs, audio_observer_frame_t *frame)
  * the frames that would otherwise go unread. */
 static bool barge_hand_over(audio_observer_t *obs, audio_observer_frame_t *frame, uint32_t epoch)
 {
+    const bool conversation = net_ws_conversation_active();
     net_ws_talk_cancel();
     for (int i = 0; i < 40; ++i) {
         preroll_drain(obs, frame);
@@ -119,6 +120,7 @@ static bool barge_hand_over(audio_observer_t *obs, audio_observer_frame_t *frame
             .score = 0.0f,
             .preroll = handed ? s_linear : NULL,
             .preroll_frames = handed,
+            .conversation = conversation,
         };
         if (net_ws_talk_start_for_wakeword(epoch, &wake)) return true;
         vTaskDelay(pdMS_TO_TICKS(50));

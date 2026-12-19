@@ -74,6 +74,9 @@ session-bound receipts:
 - `conversation_mode` (mode `conversation`): the box listens again after every
   reply without a wake word, no stage limit, 15 s of silence ends it; mode
   `oneshot` ends the conversation and the usual follow-up rule applies again.
+  A tap opens the session in this mode (`front_door.mode`): it starts the Voice
+  Agent. A wake word starts Assist: a quick answer, at most three rounds, and no
+  question after closing words ("Danke", "Das war's", "Nein", "Ende").
 - `route_switch` (`to: agent`, `utterance`): the box stops the quick session,
   opens the Companion route for this turn only (history, then a registered
   `kombify-agent` session; the saved settings are untouched), sends the
