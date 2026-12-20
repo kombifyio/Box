@@ -40,21 +40,28 @@
 #include <stdint.h>
 
 /* Speaker -> microphone loss of the box in its room, in dB (the echo the
- * reference explains). Bench-calibrated per board: `KBX barge?` prints the
- * measured excess, `KBX barge coupling <dB>` sets it until reboot
+ * reference explains), calibrated for unboosted 1x observer audio (256 Q8).
+ * Bench-calibrated per board: `KBX barge?` prints the measured excess,
+ * `KBX barge coupling <dB>` sets it until reboot
  * (docs/voice-barge-in.md has the measurement and the acceptance). */
-#define KBX_BARGE_COUPLING_DB   15.0f
+#define KBX_BARGE_COUPLING_DB   24.0f
 /* How far the microphone must stand over that echo to count as a voice. */
-#define KBX_BARGE_MARGIN_DB     8.0f
-/* Nothing quieter than this is a person in front of the box. */
-#define KBX_BARGE_FLOOR_DBFS    (-45.0f)
+#define KBX_BARGE_MARGIN_DB     6.0f
+/* Nothing quieter than this (at 1x observer gain) is a person in front of the box. */
+#define KBX_BARGE_FLOOR_DBFS    (-55.0f)
 /* A frame without any playback reads as this (no echo to explain). */
 #define KBX_BARGE_SILENCE_DBFS  (-100.0f)
 /* The reference follows the codec with a lag: no decision before this. */
 #define KBX_BARGE_SETTLE_US     ((int64_t)300 * 1000)
-/* 8 x 20 ms of voice duck the reply, 12 x 20 ms over the ducked reply commit. */
-#define KBX_BARGE_DUCK_FRAMES   8U
-#define KBX_BARGE_COMMIT_FRAMES 12U
+/* 5 x 20 ms (100 ms) of voice duck the reply, 6 x 20 ms (120 ms) over the
+ * ducked reply commit, tolerating brief consonant/plosive dips up to
+ * KBX_BARGE_MAX_DIPS frames once speech has started. */
+#define KBX_BARGE_DUCK_FRAMES   5U
+#define KBX_BARGE_COMMIT_FRAMES 6U
+#define KBX_BARGE_MAX_DIPS      2U
+/* Duck duration matching audio_duck(1300): once expired, reset ducked state
+ * so a later softer utterance can duck and commit cleanly. */
+#define KBX_BARGE_DUCK_US       ((int64_t)1300 * 1000)
 /* The duck the confirmation listens through (audio_duck's 12 dB) and how far
  * short of it the microphone must stay: the reply's own echo falls the whole
  * 12 dB, a person in the room does not. */
@@ -72,11 +79,13 @@ typedef enum {
 } kbx_barge_action_t;
 
 typedef struct {
-    bool armed;         /* the reply plays and the detector may act */
-    int64_t armed_us;   /* when it started playing (settle window) */
-    uint16_t run;       /* consecutive voice frames of the current stage */
-    bool ducked;        /* the reply was ducked for this reply */
-    float duck_mic_db;  /* microphone level that tripped the duck */
+    bool armed;           /* the reply plays and the detector may act */
+    int64_t armed_us;     /* when it started playing (settle window) */
+    uint16_t run;         /* voice frames of the current stage */
+    uint8_t dips;         /* consecutive dip frames tolerated mid-speech */
+    bool ducked;          /* the reply is currently ducked */
+    float duck_mic_db;    /* microphone level that tripped the duck */
+    int64_t duck_until_us;/* when the duck expires and stage 1 re-arms */
 } kbx_barge_t;
 
 /* S16 mono frame -> dBFS. Peak, exactly the measure the playback VU below
@@ -108,8 +117,10 @@ static inline void kbx_barge_reset(kbx_barge_t *s)
     s->armed = false;
     s->armed_us = 0;
     s->run = 0;
+    s->dips = 0;
     s->ducked = false;
     s->duck_mic_db = KBX_BARGE_SILENCE_DBFS;
+    s->duck_until_us = 0;
 }
 
 static inline void kbx_barge_arm(kbx_barge_t *s, int64_t now_us)
@@ -117,8 +128,10 @@ static inline void kbx_barge_arm(kbx_barge_t *s, int64_t now_us)
     s->armed = true;
     s->armed_us = now_us;
     s->run = 0;
+    s->dips = 0;
     s->ducked = false;
     s->duck_mic_db = KBX_BARGE_SILENCE_DBFS;
+    s->duck_until_us = 0;
 }
 
 /* One 20 ms frame while the reply plays. coupling_db is the calibrated
@@ -132,31 +145,51 @@ static inline kbx_barge_action_t kbx_barge_step(kbx_barge_t *s, float coupling_d
     if (!s->armed) return KBX_BARGE_NONE;
     if (now_us - s->armed_us < KBX_BARGE_SETTLE_US) {
         s->run = 0;
+        s->dips = 0;
+        return KBX_BARGE_NONE;
+    }
+    if (s->ducked && now_us >= s->duck_until_us) {
+        /* Duck window expired: reset stage 1 and re-arm the settle window so
+         * I2S/speaker recovery back to full volume cannot false-trigger. */
+        s->ducked = false;
+        s->duck_mic_db = KBX_BARGE_SILENCE_DBFS;
+        s->duck_until_us = 0;
+        s->run = 0;
+        s->dips = 0;
+        s->armed_us = now_us;
         return KBX_BARGE_NONE;
     }
     const float expected = playback_dbfs - coupling_db;
-    const bool voice = mic_dbfs >= KBX_BARGE_FLOOR_DBFS &&
+    bool voice = mic_dbfs >= KBX_BARGE_FLOOR_DBFS &&
         mic_dbfs >= expected + KBX_BARGE_MARGIN_DB;
-    if (!voice) {
-        s->run = 0;
-        return KBX_BARGE_NONE;
-    }
-    if (s->run < UINT16_MAX) ++s->run;
-    if (!s->ducked) {
-        if (s->run < KBX_BARGE_DUCK_FRAMES) return KBX_BARGE_NONE;
-        s->ducked = true;
-        s->duck_mic_db = mic_dbfs;
-        s->run = 0;   /* the confirmation counts over the ducked reply */
-        return KBX_BARGE_DUCK;
-    }
     /* The confirmation asks for evidence the first stage cannot produce: the
      * reply's own echo has just fallen KBX_BARGE_DUCK_DB with the playback it
      * came from, so a microphone that fell with it was echo - the coupling
      * constant alone never has to be right for that. A person in the room keeps
      * their level and passes. */
-    if (mic_dbfs < s->duck_mic_db - KBX_BARGE_DUCK_DB + KBX_BARGE_CONFIRM_DB) {
-        s->run = 0;
+    if (voice && s->ducked &&
+        mic_dbfs < s->duck_mic_db - KBX_BARGE_DUCK_DB + KBX_BARGE_CONFIRM_DB) {
+        voice = false;
+    }
+    if (!voice) {
+        if (s->run >= 2U && s->dips < KBX_BARGE_MAX_DIPS) {
+            ++s->dips;
+        } else {
+            s->run = 0;
+            s->dips = 0;
+        }
         return KBX_BARGE_NONE;
+    }
+    s->dips = 0;
+    if (s->run < UINT16_MAX) ++s->run;
+    if (!s->ducked) {
+        if (s->run < KBX_BARGE_DUCK_FRAMES) return KBX_BARGE_NONE;
+        s->ducked = true;
+        s->duck_mic_db = mic_dbfs;
+        s->duck_until_us = now_us + KBX_BARGE_DUCK_US;
+        s->run = 0;   /* the confirmation counts over the ducked reply */
+        s->dips = 0;
+        return KBX_BARGE_DUCK;
     }
     return s->run >= KBX_BARGE_COMMIT_FRAMES ? KBX_BARGE_COMMIT : KBX_BARGE_NONE;
 }

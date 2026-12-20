@@ -40,13 +40,13 @@ typedef struct {
  * writes into kbx_mww_manifest.h (models-lock.cmake), as on the S3 Box. */
 static const phrase_t K[C6_WAKE_COUNT] = {
     [C6_WAKE_KOMBIFY] = { "kombify", "Kombify", kbx_mww_kombify_start, kbx_mww_kombify_end, KBX_MWW_KOMBIFY_ARENA,
-                          KBX_MWW_KOMBIFY_WINDOW, KBX_MWW_KOMBIFY_CUTOFF, 0.5f },
+                          KBX_MWW_KOMBIFY_WINDOW, KBX_MWW_KOMBIFY_CUTOFF, 0.65f },
     [C6_WAKE_HEY_KOMBIFY] = { "hey_kombify", "Hey Kombify", kbx_mww_hey_kombify_start, kbx_mww_hey_kombify_end,
-                              KBX_MWW_HEY_KOMBIFY_ARENA, KBX_MWW_HEY_KOMBIFY_WINDOW, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.5f },
+                              KBX_MWW_HEY_KOMBIFY_ARENA, KBX_MWW_HEY_KOMBIFY_WINDOW, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.65f },
     [C6_WAKE_HEY_KUBI] = { "hey_kubi", "Hey Kubi", kbx_mww_hey_kubi_start, kbx_mww_hey_kubi_end, KBX_MWW_HEY_KUBI_ARENA,
-                           KBX_MWW_HEY_KUBI_WINDOW, KBX_MWW_HEY_KUBI_CUTOFF, 0.5f },
+                           KBX_MWW_HEY_KUBI_WINDOW, KBX_MWW_HEY_KUBI_CUTOFF, 0.62f },
     [C6_WAKE_HEY_JARVIS] = { "hey_jarvis", "Hey Jarvis", kbx_mww_hey_jarvis_start, kbx_mww_hey_jarvis_end,
-                             KBX_MWW_HEY_JARVIS_ARENA, KBX_MWW_HEY_JARVIS_WINDOW, KBX_MWW_HEY_JARVIS_CUTOFF, 0.5f },
+                             KBX_MWW_HEY_JARVIS_ARENA, KBX_MWW_HEY_JARVIS_WINDOW, KBX_MWW_HEY_JARVIS_CUTOFF, 0.65f },
 };
 
 #define FRAME 320                     /* 20 ms at 16 kHz */
@@ -209,11 +209,12 @@ static void wake_task(void *arg)
             ESP_LOGI(TAG, "wake word \"%s\" (mean %.3f, %s)", K[s_phrase].name, mean,
                      s_low_cutoff ? "candidate for the server" : "local cutoff");
             /* Hand the open microphone straight to the turn's capture so
-             * the words right after the phrase are kept. */
+             * the words right after the phrase are kept. Whenever the server
+             * verifies (s_low_cutoff), keep every candidate silent until
+             * wake_verified arrives so false ambient triggers never chime. */
             s_mic = false;
             s_listening = false;
-            const float sure = s_manifest_override > 0 ? s_manifest_override : K[s_phrase].cutoff;
-            c6_voice_wake(K[s_phrase].id, mean, s_low_cutoff && mean < sure);
+            c6_voice_wake(K[s_phrase].id, mean, s_low_cutoff);
         }
     }
 }

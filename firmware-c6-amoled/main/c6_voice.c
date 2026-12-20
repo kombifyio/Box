@@ -118,7 +118,7 @@ static char s_switch_utt[KBX_VOICE_UTTERANCE_MAX + 1U];
 
 /* Written by the websocket task, read by the voice task. */
 static volatile bool s_ws_open, s_ws_closed, s_listening, s_input_heard, s_input_final;
-static volatile bool s_turn_end, s_output_seen, s_downlink, s_accept_downlink, s_failed;
+static volatile bool s_turn_end, s_interrupted, s_output_seen, s_downlink, s_accept_downlink, s_failed;
 static volatile int8_t s_expects_reply = -1;   /* turn_end flag: -1 none, 0 no, 1 yes */
 static char s_out_tail[8];                     /* last bytes of the agent's text */
 static uint8_t s_max_followups = FOLLOWUPS_DEFAULT;
@@ -625,6 +625,12 @@ static void handle_text(const char *buf, size_t length)
     if (phases & KBX_VOICE_INPUT_HEARD) s_input_heard = true;
     if (phases & KBX_VOICE_INPUT_FINAL) s_input_final = true;
     if (phases & KBX_VOICE_OUTPUT_SEEN) s_output_seen = true;
+    if ((phases & KBX_VOICE_INTERRUPTED) && (s_output_seen || s_downlink)) {
+        s_interrupted = true;
+        s_accept_downlink = false;
+        drain_ring();
+        ESP_LOGI(TAG, "reply interrupted -> downlink flushed");
+    }
     if (kbx_voice_turn_ended(phases, s_output_seen)) s_turn_end = true;
     if (phases & KBX_VOICE_SESSION_END) s_ws_closed = true;
     cJSON_Delete(root);
@@ -785,6 +791,8 @@ static bool cancelled(void)
 {
     if (take_tap()) {
         ESP_LOGI(TAG, "cancelled by tap");
+        s_accept_downlink = false;
+        drain_ring();
         fail(KBX_VOICE_ERR_NONE, 0, "cancelled");
         return true;
     }
@@ -802,7 +810,7 @@ static void play_reply(void)
     uint8_t carry = 0;
     bool has_carry = false;
     for (;;) {
-        if (cancelled() || s_switch_pending) break;
+        if (cancelled() || s_switch_pending || s_interrupted) break;
         size_t n = 0;
         uint8_t *p = xRingbufferReceiveUpTo(s_ring, &n, pdMS_TO_TICKS(40), PLAY_CHUNK);
         if (p) {
@@ -825,9 +833,11 @@ static void play_reply(void)
             break;
         }
     }
-    /* Let the DMA run out on silence instead of cutting the last word. */
-    memset(s_play, 0, sizeof(s_play));
-    c6_audio_spk_write(s_play, PLAY_CHUNK / 2);
+    /* Let the DMA run out on silence on normal EOF; on cancel/interrupt stop immediately. */
+    if (!s_interrupted && !s_failed) {
+        memset(s_play, 0, sizeof(s_play));
+        c6_audio_spk_write(s_play, PLAY_CHUNK / 2);
+    }
     c6_audio_spk_close();
     ESP_LOGI(TAG, "reply played: %u B", (unsigned)s_downlink_bytes);
 }
@@ -927,7 +937,7 @@ static void capture_stop(void)
 static void reset_turn_state(void)
 {
     s_ws_open = s_ws_closed = s_listening = s_input_heard = s_input_final = false;
-    s_turn_end = s_output_seen = s_downlink = s_failed = false;
+    s_turn_end = s_interrupted = s_output_seen = s_downlink = s_failed = false;
     s_verifying = s_wake_rejected = s_wake_verified = s_turn_ws_up = s_turn_listened = false;
     s_verify_ms = 0;
     s_accept_downlink = true;
@@ -971,13 +981,15 @@ static bool followup_wanted(void)
 static bool followup_begin(void)
 {
     s_input_heard = s_input_final = false;
-    s_turn_end = s_output_seen = s_downlink = false;
+    s_turn_end = s_interrupted = s_output_seen = s_downlink = false;
+    s_accept_downlink = true;
     s_downlink_bytes = 0;
     s_last_opcode = 0;
     s_expects_reply = -1;
     s_out_tail[0] = 0;
     set_caption("", false);
     vTaskDelay(pdMS_TO_TICKS(FOLLOWUP_ECHO_GUARD_MS));
+    if (cancelled()) return false;
     if (c6_audio_mic_open() != ESP_OK) {
         fail(KBX_VOICE_ERR_UNKNOWN, 0, "microphone");
         return false;
@@ -996,6 +1008,7 @@ static bool reply_phase(unsigned stage)
     const int64_t think_max = s_agent_turn ? COMPANION_THINK_MAX_US : THINK_MAX_US;
     while (!s_downlink) {
         if (cancelled() || s_failed || s_switch_pending) return false;
+        if (s_interrupted) break;
         /* A turn_end left over from the previous reply must not end this one. */
         if (s_ws_closed || (s_turn_end && (!stage || s_input_heard || s_input_final))) break;
         if (esp_timer_get_time() - think_start > think_max) {
@@ -1004,8 +1017,9 @@ static bool reply_phase(unsigned stage)
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    if (s_downlink) play_reply();
+    if (s_downlink && !s_interrupted) play_reply();
     if (s_failed || s_ws_closed || s_switch_pending) return false;
+    if (s_interrupted) return s_conversation;
     return followup_wanted();
 }
 
@@ -1115,7 +1129,7 @@ static bool run_companion(void)
     }
     delete_session();
     s_ws_open = s_ws_closed = s_listening = false;
-    s_turn_end = s_output_seen = s_downlink = false;
+    s_turn_end = s_interrupted = s_output_seen = s_downlink = false;
     s_downlink_bytes = 0;
     s_ws_http_status = 0;
     s_last_opcode = 0;

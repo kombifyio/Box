@@ -131,6 +131,11 @@ bool net_ws_wake_verifies(void);
 /* Wake word during a reply (full duplex): stop playback and the request,
  * then start a new listening turn; waits up to 2 s for the teardown. */
 bool net_ws_talk_barge_in(uint32_t mute_epoch, const net_ws_wake_t *wake);
+/* In-session voice barge-in (non-AEC): stop local playback immediately, send
+ * {"type":"cancel"} over the open WebSocket and start capturing on the same
+ * session with the captured pre-roll ahead of live speech. Returns false when
+ * no reusable WebSocket session is open (caller may fall back to teardown). */
+bool net_ws_barge_in_cancel(uint32_t mute_epoch, const int16_t *preroll, size_t preroll_frames);
 bool net_ws_talk_toggle(void);
 /* A silent candidate is being checked: screens stay as they were. A tap
  * meanwhile confirms it (true) and the turn goes on as if tapped. */

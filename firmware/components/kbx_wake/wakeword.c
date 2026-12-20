@@ -116,14 +116,13 @@ static const phrase_t k_phrases[] = {
      * (kbx_mww_manifest.h): for the own models the lowest cutoff whose
      * validation false accepts stay under the target (training evaluation,
      * evaluations/<id>.json), for Hey Jarvis the stock 0.97.
-     * candidate: the manifests' candidate_cutoff where the server verifies
-     * the phrase before it connects a provider (two-stage wake word, S5).
-     * Hey Jarvis has no evaluation of its own; it takes the C6's 0.50, the
-     * value the lab C6 has run since round 3. */
-    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     KBX_MWW_KOMBIFY_TAG, KBX_MWW_KOMBIFY_CUTOFF,     0.50f, 0, false },
-    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", KBX_MWW_HEY_KOMBIFY_TAG, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.50f, 1, false },
-    { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    KBX_MWW_HEY_KUBI_TAG, KBX_MWW_HEY_KUBI_CUTOFF,    0.50f, 2, false },
-    { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  KBX_MWW_HEY_JARVIS_TAG,KBX_MWW_HEY_JARVIS_CUTOFF,  0.50f, 3, true },
+     * candidate: stage-one cutoff where the server verifies the phrase before
+     * it connects a provider (two-stage wake word, S5). Raised above 0.50 to
+     * avoid excessive false ambient candidates while keeping strong recall. */
+    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     KBX_MWW_KOMBIFY_TAG, KBX_MWW_KOMBIFY_CUTOFF,     0.65f, 0, false },
+    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", KBX_MWW_HEY_KOMBIFY_TAG, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.65f, 1, false },
+    { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    KBX_MWW_HEY_KUBI_TAG, KBX_MWW_HEY_KUBI_CUTOFF,    0.62f, 2, false },
+    { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  KBX_MWW_HEY_JARVIS_TAG,KBX_MWW_HEY_JARVIS_CUTOFF,  0.65f, 3, true },
 };
 #define PHRASE_COUNT ((int)(sizeof(k_phrases) / sizeof(k_phrases[0])))
 #define NVS_KEY_PHRASE     "phrase_v1"
@@ -392,16 +391,21 @@ static int recent_peak_dbfs(void)
 static bool may_observe(void)
 {
     /* With echo cancellation the detector also listens while a reply or a
-     * cue plays, so the wake word interrupts the reply (barge-in). */
+     * cue plays (even though full-duplex AEC keeps net_ws_talk_active() true),
+     * so the wake word interrupts the reply (barge-in). Ordinary listening
+     * without playback stays excluded. */
     const bool duplex = audio_aec_active();
-    if (audio_is_muted() || net_ws_talk_active() ||
-        (!duplex && (audio_is_speaking() || !audio_play_agent_idle()))) {
+    if (audio_is_muted()) {
         return false;
     }
-    /* The reply is the barge-in window: the session is busy, so
-     * net_ws_ready_for_talk() refuses, but a hit here stops the reply and
-     * takes the next turn (net_ws_talk_barge_in). */
-    if (duplex && (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active())) {
+    if (duplex && (audio_is_speaking() || !audio_play_agent_idle())) {
+        return true;
+    }
+    if (net_ws_talk_active() || (!duplex && (audio_is_speaking() || !audio_play_agent_idle()))) {
+        return false;
+    }
+    /* Conversation follow-up on AEC boards stays observable for wake hits. */
+    if (duplex && net_ws_conversation_active()) {
         return true;
     }
     /* Test mode measures the detector alone, also offline. */
@@ -602,9 +606,20 @@ static bool candidate_mode(void)
     return s_cand_count < CANDIDATES_PER_HOUR;
 }
 
+/* True when an AEC board is currently playing a reply or in an active
+ * conversation: wake-word barge-in here requires the standalone cutoff so
+ * low-score echo residue cannot interrupt playback and chime unverified. */
+static bool barge_window(void)
+{
+    return audio_aec_active() &&
+        (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active());
+}
+
 /* The cutoff the detector should run now. */
 static float cutoff_now(void)
 {
+    const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
+    if (barge_window() && local_bar > 0.0f) return local_bar;
     return candidate_mode() ? k_phrases[s_phrase].candidate : standalone_cutoff();
 }
 
@@ -623,14 +638,23 @@ static void apply_cutoff(engine_t *e)
         return;
     }
     if (!e->mww) return;
-    const bool candidate = candidate_mode();
-    const float cutoff = candidate ? k_phrases[s_phrase].candidate : standalone_cutoff();
+    const bool barge = barge_window();
+    const bool candidate = !barge && candidate_mode();
+    const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
+    const float cutoff = barge && local_bar > 0.0f ? local_bar
+                       : candidate ? k_phrases[s_phrase].candidate : standalone_cutoff();
     if (s_applied_cutoff == cutoff) return;
     s_applied_cutoff = cutoff;
     mww_set_cutoff(e->mww, cutoff);
     ESP_LOGI(TAG, "wake: \"%s\" cutoff %.3f (%s)", k_phrases[s_phrase].phrase,
-             (double)cutoff, candidate ? "candidate, the server verifies" : "local only");
+             (double)cutoff, barge ? "barge-in standalone"
+                           : candidate ? "candidate, the server verifies" : "local only");
 }
+
+/* MWW runs on unboosted 1x audio (s_mww_gain default 1) while live capture uses
+ * 14x gain; boost the pre-roll copy to a moderate level (with int16 clamping)
+ * so stage-2 STT receives healthy SNR without altering MWW's own 1x input. */
+#define PREROLL_TARGET_GAIN 6U
 
 /* Keep the last PREROLL_FRAMES (1.5 s) of microphone audio, oldest first, for
  * the server's stage-two check. Only while a candidate can be nominated. */
@@ -642,8 +666,20 @@ static void preroll_push(const int16_t *pcm)
                 (PREROLL_FRAMES - 1U) * PCM_DSP_OUTPUT_BYTES_20MS);
         --s_preroll_n;
     }
-    memcpy(s_preroll + s_preroll_n * PCM_DSP_OUTPUT_SAMPLES_20MS, pcm,
-           PCM_DSP_OUTPUT_BYTES_20MS);
+    int16_t *dst = s_preroll + s_preroll_n * PCM_DSP_OUTPUT_SAMPLES_20MS;
+    const uint8_t mww_gain = s_mww_gain;
+    if (k_phrases[s_phrase].engine == WAKE_ENGINE_MWW &&
+        mww_gain > 0U && mww_gain < PREROLL_TARGET_GAIN) {
+        const int32_t gain_q8 = (int32_t)((PREROLL_TARGET_GAIN * 256U) / mww_gain);
+        for (size_t i = 0; i < PCM_DSP_OUTPUT_SAMPLES_20MS; ++i) {
+            int32_t v = ((int32_t)pcm[i] * gain_q8) >> 8;
+            if (v > INT16_MAX) v = INT16_MAX;
+            else if (v < INT16_MIN) v = INT16_MIN;
+            dst[i] = (int16_t)v;
+        }
+    } else {
+        memcpy(dst, pcm, PCM_DSP_OUTPUT_BYTES_20MS);
+    }
     ++s_preroll_n;
 }
 
@@ -1120,49 +1156,48 @@ static void detector_task(void *arg)
         track_near_miss(&e, hit, candidate_mode(), esp_timer_get_time());
         if (!hit) continue;
 
+        const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
+        const bool barge = !s_test && barge_window();
+        float mean = e.mww ? mww_hit_mean(e.mww) : 0.0f;
+        /* During playback on an AEC board, require the standalone cutoff for
+         * wake-word barge-in so low-confidence echo residue cannot stop the
+         * reply and chime unverified (real speech barge-in and spoken "Stop"
+         * handle speaking over a reply instead). */
+        if (barge && e.mww && local_bar > 0.0f && mean < local_bar) {
+            ESP_LOGI(TAG, "wake: ignoring low-score hit %.3f (< %.3f) during playback",
+                     (double)mean, (double)local_bar);
+            engine_reset(&e);
+            s_preroll_n = 0;
+            paused = true;
+            continue;
+        }
         ++s_hits;
         ++s_stat_hits;
         int level = recent_peak_dbfs();
-        float mean = e.mww ? mww_hit_mean(e.mww) : 0.0f;
-        /* Two-stage wake word: below the phrase's own cutoff this hit only
-         * nominates the phrase; the server decides, and the pre-roll goes
-         * with it. A hit that reaches the manifest cutoff (and the account's
-         * standalone cutoff) is decided here: it starts a plain turn, so the
-         * provider connects without the server's verification window. The
-         * learned offset never lowers that bar, so a hit it eased in is
-         * still verified and keeps teaching in both directions. */
-        const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
-        const bool candidate = candidate_mode() && !(e.mww && local_bar > 0.0f && mean >= local_bar);
+        /* Two-stage wake word: whenever the server verifies (candidate_mode),
+         * always nominate the candidate with its pre-roll so stage-2 verifies
+         * the phrase (including unqualified models like hey_kubi and high-score
+         * false accepts) and Assist wake routing stays intact. While idle,
+         * every nominated candidate stays silent until wake_verified arrives. */
+        const bool candidate = candidate_mode();
         net_ws_wake_t wake = {
             .phrase = k_phrases[s_phrase].id,
             .score = candidate ? mean : 0.0f,
             .preroll = candidate && s_preroll ? s_preroll : NULL,
             .preroll_frames = candidate && s_preroll ? s_preroll_n : 0,
+            .silent = candidate && !barge,
         };
         bool started = false;
-        bool barge = false;
         if (e.mww && !candidate) {
             const int64_t t = esp_timer_get_time();
             if (s_near_at_us && t - s_near_at_us <= NEAR_REPEAT_US) learn(EASE_LEARN_STEP);
             s_near_at_us = 0;
         }
         if (!s_test && audio_observer_epoch_current(frame.mute_epoch)) {
-            /* Barge-in: a hit while the reply plays stops it and listens. */
-            barge = audio_aec_active() &&
-                (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active());
-            /* Only a candidate is announced as one: a hit at the manifest
-             * cutoff is a turn already, not a phrase for the server to check.
-             * User speech has priority: with echo
-             * cancellation the reply is gone from the microphone, so a
-             * candidate barges in too. The server keeps every candidate the
-             * Box chimed for; on 2026-12-09 the owner's own wake words scored
-             * 0.50-0.64, far below the confident bar. */
             const net_ws_wake_t *cand = candidate ? &wake : NULL;
-            /* Nobody should notice a candidate before the server found the
-             * phrase. During a reply the stopped playback already shows it. */
-            wake.silent = candidate && !barge;
             if (barge && candidate)
-                ESP_LOGI(TAG, "wake: candidate %.3f barges in during the reply", (double)mean);
+                ESP_LOGI(TAG, "wake: confident hit %.3f (>= %.3f) barges in during the reply",
+                         (double)mean, (double)local_bar);
             started = barge ? net_ws_talk_barge_in(frame.mute_epoch, cand)
                             : net_ws_talk_start_for_wakeword(frame.mute_epoch, cand);
             if (started) {

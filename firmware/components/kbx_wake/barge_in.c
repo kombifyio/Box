@@ -36,9 +36,11 @@ static const char *TAG = "kbx_barge";
 #define FRAME_BYTES   AUDIO_CAPTURE_16K_FRAME_BYTES
 #define PREROLL_FRAMES KBX_BARGE_PREROLL_FRAMES
 
-/* Duck length: long enough for the confirmation below (12 frames = 240 ms) with
- * room to spare, short enough that a false duck is only a 1.3 s dip. */
+/* Duck length: matches KBX_BARGE_DUCK_US (1300 ms) in barge_in.h. */
 #define DUCK_MS 1300U
+/* Pre-roll boost for stage-1/STT uplink: observer runs at 1x (256 Q8) for
+ * unclipped barge-in energy measurement, while live uplink uses 14x gain. */
+#define BARGE_PREROLL_GAIN_Q8 (6U * 256U)
 
 static kbx_barge_t s_state;
 static volatile bool s_ready;
@@ -52,13 +54,20 @@ static int16_t *s_linear;
 static uint16_t s_ring_head;   /* next write */
 static uint16_t s_ring_count;
 
-static bool reply_playing(void)
+static bool speaker_playing(void)
 {
-    return (audio_is_speaking() || !audio_play_agent_idle()) && !audio_is_muted();
+    return audio_is_speaking() || !audio_play_agent_idle();
 }
 
-/* Only where the echo canceller does not already give full duplex: with AEC the
- * wake word barges in itself (wakeword.c) and the mic is clean. */
+static bool reply_playing(void)
+{
+    if (audio_is_muted()) return false;
+    return speaker_playing() || (net_ws_request_active() && !net_ws_talk_active());
+}
+
+/* Only where the echo canceller does not already give full duplex: with AEC
+ * net_ws.c streams full-duplex mic uplink directly to the server during
+ * THINKING/SPEAKING, and stop_word.c + standalone wakeword.c cover local cuts. */
 static bool detector_applies(void)
 {
     return !audio_aec_active();
@@ -73,7 +82,13 @@ static void preroll_reset(void)
 static void preroll_push(const int16_t *samples)
 {
     if (!s_ring || !samples) return;
-    memcpy(s_ring + (size_t)s_ring_head * FRAME_SAMPLES, samples, FRAME_BYTES);
+    int16_t *dst = s_ring + (size_t)s_ring_head * FRAME_SAMPLES;
+    for (size_t i = 0; i < FRAME_SAMPLES; ++i) {
+        int32_t v = ((int32_t)samples[i] * (int32_t)BARGE_PREROLL_GAIN_Q8) >> 8;
+        if (v > INT16_MAX) v = INT16_MAX;
+        else if (v < INT16_MIN) v = INT16_MIN;
+        dst[i] = (int16_t)v;
+    }
     s_ring_head = (uint16_t)((s_ring_head + 1U) % PREROLL_FRAMES);
     if (s_ring_count < PREROLL_FRAMES) ++s_ring_count;
 }
@@ -100,26 +115,31 @@ static void preroll_drain(audio_observer_t *obs, audio_observer_frame_t *frame)
     }
 }
 
-/* Stop the reply and start the person's turn without losing what they say while
- * the transport tears down: the request is cancelled first (quick), then this
- * task keeps draining the observer into the ring and offers the turn every 50 ms
- * for up to two seconds - the same bound net_ws_talk_barge_in waits for, minus
- * the frames that would otherwise go unread. */
+/* Stop local playback immediately and hand the person's speech to the open
+ * session via in-session {"type":"cancel"} so the reply cuts off in <20 ms
+ * without a 2+ s WebSocket/HTTPS teardown. Falls back to full session cancel
+ * and reopen only if the WebSocket is not open. */
 static bool barge_hand_over(audio_observer_t *obs, audio_observer_frame_t *frame, uint32_t epoch)
 {
+    audio_play_agent_holdoff();
+    preroll_drain(obs, frame);
+    const uint16_t handed = preroll_linearise();
+    if (net_ws_barge_in_cancel(epoch, handed ? s_linear : NULL, handed)) {
+        return true;
+    }
     const bool conversation = net_ws_conversation_active();
     net_ws_talk_cancel();
     for (int i = 0; i < 40; ++i) {
         preroll_drain(obs, frame);
-        const uint16_t handed = preroll_linearise();
+        const uint16_t fallback_handed = preroll_linearise();
         net_ws_wake_t wake = {
             /* No phrase: this is not a wake candidate and the server proves
              * nothing. The pre-roll is simply the first audio of the turn, so
              * nothing the person said over the reply is lost. */
             .phrase = NULL,
             .score = 0.0f,
-            .preroll = handed ? s_linear : NULL,
-            .preroll_frames = handed,
+            .preroll = fallback_handed ? s_linear : NULL,
+            .preroll_frames = fallback_handed,
             .conversation = conversation,
         };
         if (net_ws_talk_start_for_wakeword(epoch, &wake)) return true;
@@ -134,35 +154,50 @@ static void barge_task(void *arg)
     audio_observer_t *obs = NULL;
     while (!obs) {
         obs = audio_observer_create_16k();
+        /* Unboosted 1x gain: avoid 14x uplink clipping so echo-vs-voice level
+         * measurements remain linear across room speech and speaker playback. */
+        if (obs) audio_observer_set_gain_q8(obs, 256U);
         if (!obs) vTaskDelay(pdMS_TO_TICKS(5000));
     }
     s_ready = true;
     ESP_LOGI(TAG, "voice barge-in ready: coupling %.1f dB, margin %.1f dB, floor %.0f dBFS "
-             "(duck %u ms after %u frames, interrupt after %u more)",
+             "(duck %u ms after %u frames, interrupt after %u more, max dips %u)",
              (double)s_coupling_db, (double)KBX_BARGE_MARGIN_DB, (double)KBX_BARGE_FLOOR_DBFS,
              (unsigned)DUCK_MS, (unsigned)KBX_BARGE_DUCK_FRAMES,
-             (unsigned)KBX_BARGE_COMMIT_FRAMES);
+             (unsigned)KBX_BARGE_COMMIT_FRAMES, (unsigned)KBX_BARGE_MAX_DIPS);
 
     static audio_observer_frame_t frame;
     int64_t refractory_until_us = 0;
     bool watching = false;
+    bool was_playing = false;
     for (;;) {
         if (!reply_playing() || !detector_applies()) {
             if (watching) {
                 watching = false;
+                was_playing = false;
                 kbx_barge_reset(&s_state);
                 preroll_reset();
             }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
+        const bool playing = speaker_playing();
         if (!watching) {
-            /* Fresh reply: no audio from before it and no decision until the
-             * reference has caught up with the first echo. */
+            /* Fresh thinking/reply window: no audio from before it and no
+             * decision until the reference has caught up with the first echo. */
             audio_observer_reset_16k(obs);
             kbx_barge_arm(&s_state, esp_timer_get_time());
             preroll_reset();
             watching = true;
+            was_playing = playing;
+        } else if (playing && !was_playing) {
+            /* Transitioned from THINKING into SPEAKING: re-arm settle window
+             * so the initial speaker echo burst cannot false-duck before the
+             * playback VU reference catches up. */
+            kbx_barge_arm(&s_state, esp_timer_get_time());
+            was_playing = true;
+        } else if (!playing) {
+            was_playing = false;
         }
         const esp_err_t err = audio_observer_read_16k(obs, &frame);
         if (err == ESP_ERR_NOT_FOUND) {

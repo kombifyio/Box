@@ -353,18 +353,23 @@ static void barge_in_decision(void)
 
     /* A coupling constant that overstates the loss is the dangerous case: the
      * echo alone then stands over the expected echo and ducks the reply. The
-     * confirmation does not depend on the constant, so the box still never
-     * interrupts its own answer. */
+     * confirmation does not depend on the constant, so even as ducks expire
+     * (audio_duck returns playback to full volume) and re-arm, the box still
+     * never interrupts its own answer. */
     const float biased = coupling + 10.0f;   /* expected echo 10 dB too low */
     barge_rearm(&s, &now);
     for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
         assert(kbx_barge_step(&s, biased, echo, played, now) == KBX_BARGE_NONE);
     }
     assert(kbx_barge_step(&s, biased, echo, played, now) == KBX_BARGE_DUCK);
+    int64_t duck_end = now + KBX_BARGE_DUCK_US;
     now += 20000;
     for (i = 0; i < 400; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, biased, echo - KBX_BARGE_DUCK_DB,
-            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+        const float drop = now < duck_end ? KBX_BARGE_DUCK_DB : 0.0f;
+        kbx_barge_action_t act = kbx_barge_step(&s, biased, echo - drop,
+            played - drop, now);
+        assert(act != KBX_BARGE_COMMIT);
+        if (act == KBX_BARGE_DUCK) duck_end = now + KBX_BARGE_DUCK_US;
     }
     /* Under the same wrong constant a person who does not fall still gets in. */
     barge_rearm(&s, &now);
@@ -377,6 +382,62 @@ static void barge_in_decision(void)
             played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
     }
     assert(kbx_barge_step(&s, biased, echo + 20.0f,
+        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
+    now += 20000;
+
+    /* Consonant/plosive dips up to KBX_BARGE_MAX_DIPS frames mid-speech do not
+     * reset the run, while a longer silence resets it cleanly. */
+    barge_rearm(&s, &now);
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
+    now += 20000;
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
+    now += 20000;
+    for (i = 0; i < KBX_BARGE_MAX_DIPS; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo, played, now) == KBX_BARGE_NONE);
+    }
+    assert(s.run == 2);
+    for (i = 2; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
+    now += 20000;
+    /* Two voice frames, a brief dip, then remaining commit frames still commit. */
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    now += 20000;
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    now += 20000;
+    assert(kbx_barge_step(&s, coupling, echo - KBX_BARGE_DUCK_DB, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    now += 20000;
+    for (i = 2; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 20.0f,
+            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 20.0f,
+        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
+    now += 20000;
+
+    /* Duck expiry: after an earlier loud duck expires (KBX_BARGE_DUCK_US) and
+     * playback settles back, s.ducked resets so a later softer voice can duck
+     * and commit cleanly. */
+    barge_rearm(&s, &now);
+    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 25.0f, played, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 25.0f, played, now) == KBX_BARGE_DUCK);
+    now += KBX_BARGE_DUCK_US;
+    assert(kbx_barge_step(&s, coupling, echo, played, now) == KBX_BARGE_NONE);
+    assert(!s.ducked);
+    now += KBX_BARGE_SETTLE_US;
+    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 12.0f, played, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 12.0f, played, now) == KBX_BARGE_DUCK);
+    now += 20000;
+    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, echo + 12.0f,
+            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, echo + 12.0f,
         played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
     now += 20000;
 

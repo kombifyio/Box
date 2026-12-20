@@ -390,6 +390,12 @@ static bool s_turn_conversation;   /* the bound entry mode (true = conversation)
 static bool s_turn_bound;          /* this turn came from a bound phrase */
 /* The server ended the input turn or closed: no more uplink this turn. */
 static bool s_uplink_stopped;
+/* In-session barge-in cancel fence: drop stale downlink audio and trailing
+ * turn_end from the cancelled reply until the server acks with interrupted
+ * (or the short safety deadline expires). */
+static volatile bool s_cancel_ack_pending;
+static volatile bool s_cancel_drop_turn_end;
+static int64_t s_cancel_ack_deadline_us;
 /* dev17: the socket stopped taking uplink audio since this time (0 = no).
  * Audio stays in the PSRAM FIFO meanwhile; the turn ends only when the
  * wait or the backlog exceeds ~3 s, or the socket really closed. */
@@ -605,6 +611,9 @@ static void cancel_request(void)
     s_media_ready = false;
     s_wake_turn = false;
     s_wake_silent = false;
+    s_cancel_ack_pending = false;
+    s_cancel_drop_turn_end = false;
+    s_cancel_ack_deadline_us = 0;
     ++s_revision;
     clear_pcm(false);
     kbx_voice_text_reset(&s_text);
@@ -762,7 +771,7 @@ static void downlink_reset(void)
 /* Caller holds state and the previous capture worker has stopped. Reuse the
  * same provider session, but accept only fresh microphone blocks and reset
  * every input/reply fence before another turn. Playback must already be idle. */
-static bool begin_capture_turn(void)
+static bool begin_capture_turn(bool play_cue)
 {
     clear_pcm(true);
     if (audio_capture_start_16k() != ESP_OK) {
@@ -771,7 +780,7 @@ static bool begin_capture_turn(void)
     }
     s_talk_active = true;
     s_capture_running = true;
-    if (!s_wake_silent) cue_listen_start();
+    if (play_cue && !s_wake_silent) cue_listen_start();
     s_capture_started = true;
     s_capture_revision = s_revision;
     s_input_complete = false;
@@ -787,6 +796,9 @@ static bool begin_capture_turn(void)
     s_out_tail[0] = 0;
     s_uplink_stopped = false;
     s_uplink_blocked_since_us = 0;
+    s_cancel_ack_pending = false;
+    s_cancel_drop_turn_end = false;
+    s_cancel_ack_deadline_us = 0;
     int64_t now = esp_timer_get_time();
     s_no_input_deadline_us = s_media_ready ? now + no_input_us() : 0;
     s_request_deadline_us = now + (s_media_ready ? s_talk_max_us : TALK_STARTUP_US);
@@ -1709,6 +1721,9 @@ static void handle_ws_text(const char *buf, size_t length)
                      * path can open the listening window. */
                     audio_play_agent_complete();
                     s_reply_done = true;
+                    s_talk_active = false;
+                    cue_listen_end();
+                    clear_pcm(false);
                     s_uplink_stopped = true;
                     s_reply_deadline_us = 0;
                     s_no_input_deadline_us = 0;
@@ -1787,8 +1802,12 @@ static void handle_ws_text(const char *buf, size_t length)
                 return;
             }
         }
-        if (phases & KBX_VOICE_INPUT_HEARD) s_input_heard = true;
-        if (phases & KBX_VOICE_OUTPUT_SEEN) s_output_seen = true;
+        if (!s_cancel_ack_pending && (phases & KBX_VOICE_INPUT_HEARD)) s_input_heard = true;
+        if (!s_cancel_ack_pending && !(s_cancel_drop_turn_end && (phases & KBX_VOICE_TURN_END)) &&
+            (phases & KBX_VOICE_OUTPUT_SEEN)) {
+            s_cancel_drop_turn_end = false;
+            s_output_seen = true;
+        }
         {
             const cJSON *jt2 = cJSON_GetObjectItemCaseSensitive(root, "type");
             const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
@@ -1817,21 +1836,78 @@ static void handle_ws_text(const char *buf, size_t length)
             }
         }
         if (phases & KBX_VOICE_INTERRUPTED) {
+            const int64_t now = esp_timer_get_time();
+            bool is_cancel_ack = false;
+            const cJSON *meta = cJSON_GetObjectItemCaseSensitive(root, "provider_metadata");
+            if (cJSON_IsObject(meta)) {
+                const cJSON *reason = cJSON_GetObjectItemCaseSensitive(meta, "reason");
+                if (cJSON_IsString(reason) && reason->valuestring &&
+                    (!strcmp(reason->valuestring, "client_cancel") ||
+                     !strcmp(reason->valuestring, "voice_stop"))) {
+                    is_cancel_ack = true;
+                }
+            }
+            const bool was_replying = s_reply_started || s_output_seen;
+            if (s_cancel_ack_pending) {
+                if (!is_cancel_ack) {
+                    /* Earlier speech_started/barge-in frame that raced ahead of
+                     * our client_cancel ack: keep the downlink fence armed. */
+                    cJSON_Delete(root);
+                    return;
+                }
+                s_cancel_ack_pending = false;
+                s_cancel_ack_deadline_us = 0;
+            }
+            /* Keep s_cancel_drop_turn_end armed for both explicit cancel acks
+             * and provider-driven interruptions of an active reply, so a
+             * trailing AgentAudioDone / turn_end from the interrupted reply
+             * cannot stop the new capture. */
+            if (is_cancel_ack || was_replying) {
+                s_cancel_drop_turn_end = true;
+            }
             downlink_reset();
             audio_play_agent_flush();
+            audio_play_agent_resume();
+            s_reply_started = false;
+            s_reply_done = false;
+            s_output_seen = false;
+            s_idle_since_us = 0;
+            s_expects_reply = -1;
+            s_out_tail[0] = 0;
+            if (!is_cancel_ack || !s_audio_end_sent) {
+                s_reply_deadline_us = 0;
+                s_input_final_received = false;
+                s_audio_end_sent = false;
+                s_input_heard = (phases & KBX_VOICE_INPUT_HEARD) != 0;
+                s_uplink_stopped = false;
+                s_no_input_deadline_us = now + no_input_us();
+            }
+            s_request_deadline_us = now + s_talk_max_us;
+            if (s_talk_active && !s_audio_end_sent) {
+                box_status_set(KBX_HOST_LISTENING);
+            }
+            ESP_LOGI(TAG, "reply interrupted -> playback flushed%s",
+                     s_talk_active ? ", listening" : "");
         }
-        if (phases & KBX_VOICE_INPUT_FINAL) {
+        if (!s_cancel_ack_pending && (phases & KBX_VOICE_INPUT_FINAL)) {
+            s_cancel_drop_turn_end = false;
             s_input_final_received = true;
-            s_talk_active = false;
-            cue_listen_end();
-            clear_pcm(false);
+            if (!audio_aec_active()) {
+                s_talk_active = false;
+                cue_listen_end();
+                clear_pcm(false);
+            } else {
+                /* Full-duplex AEC: keep mic capture and uplink streaming through
+                 * THINKING and SPEAKING so providers hear barge-in and "Stop". */
+                cue_listen_end();
+            }
         }
-        if ((phases & KBX_VOICE_INPUT_FINAL) && !s_reply_started && !s_reply_done) {
+        if (!s_cancel_ack_pending && (phases & KBX_VOICE_INPUT_FINAL) && !s_reply_started && !s_reply_done) {
             s_reply_deadline_us = esp_timer_get_time() + TALK_REPLY_US;
             audio_play_agent_resume();
             box_status_set(KBX_HOST_THINKING);
         }
-        if (kbx_voice_turn_ended(phases, s_output_seen) && !s_reply_done) {
+        if (!s_cancel_ack_pending && !s_cancel_drop_turn_end && kbx_voice_turn_ended(phases, s_output_seen) && !s_reply_done) {
             s_reply_done = true;
             s_talk_active = false;
             cue_listen_end();
@@ -1848,7 +1924,7 @@ static void handle_ws_text(const char *buf, size_t length)
         /* The server ended this input turn (after input was heard) or the
          * session: stop sending. A late turn_end of the previous reply
          * cannot stop a fresh capture that has heard nothing yet. */
-        bool input_turn_over = (phases & KBX_VOICE_TURN_END) &&
+        bool input_turn_over = !s_cancel_ack_pending && !s_cancel_drop_turn_end && (phases & KBX_VOICE_TURN_END) &&
             (s_input_heard || s_input_final_received);
         /* A pending restart replays this capture in the next session. */
         if ((input_turn_over || (phases & KBX_VOICE_SESSION_END)) && !s_uplink_stopped && !s_restart_pending) {
@@ -2093,15 +2169,29 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
                 xSemaphoreGive(s_lock);
                 break;
             }
+            if (s_cancel_ack_pending) {
+                if (esp_timer_get_time() < s_cancel_ack_deadline_us) {
+                    /* Drop stale in-flight audio from the cancelled reply until
+                     * the server acknowledges with interrupted. */
+                    xSemaphoreGive(s_lock);
+                    break;
+                }
+                s_cancel_ack_pending = false;
+                s_cancel_drop_turn_end = false;
+                s_cancel_ack_deadline_us = 0;
+            }
+            s_cancel_drop_turn_end = false;
             if (s_text.active) {
                 publish_locked(KBX_VOICE_ERR_UNKNOWN, 0, "bad_frame");
                 cancel_request();
                 xSemaphoreGive(s_lock);
                 break;
             }
-            /* Stop the producer before invalidating its queue. Otherwise a
-             * concurrent push could mistake half-duplex stop for overflow. */
-            if (s_talk_active) {
+            const bool duplex = audio_aec_active();
+            /* Stop the producer before invalidating its queue on half-duplex
+             * boards. With AEC active, keep full-duplex mic uplink running so
+             * the server hears speech barge-in and spoken "Stop" in real time. */
+            if (s_talk_active && !duplex) {
                 s_talk_active = false;
                 cue_listen_end();
                 ESP_LOGI(TAG, "downlink %d B - talk stop (half-duplex)", ev->data_len);
@@ -2109,7 +2199,15 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             s_output_seen = true;
             if (!s_reply_started) {
                 s_reply_started = true;
-                clear_pcm(false);
+                if (!duplex) {
+                    clear_pcm(false);
+                } else {
+                    xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
+                    s_pcm.hold = false;
+                    s_pcm.replay = 0;
+                    s_pcm.preroll = 0;
+                    xSemaphoreGive(s_pcm_lock);
+                }
             }
             s_reply_deadline_us = esp_timer_get_time() + TALK_REPLY_US;
             /* Raw S16 mono. Carry an odd leftover byte across WS fragments so
@@ -2550,6 +2648,9 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
      * other attempt keeps the fresh 30 s startup window. */
     s_request_deadline_us = held && s_t_tap ? s_t_tap + s_talk_max_us : now + TALK_STARTUP_US;
     s_uplink_blocked_since_us = 0;
+    s_cancel_ack_pending = false;
+    s_cancel_drop_turn_end = false;
+    s_cancel_ack_deadline_us = 0;
     s_wake_rejected = s_wake_verified = false;
     s_mode_sent = false;
     s_mode_deadline_us = 0;
@@ -2560,12 +2661,13 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
     size_t queued = s_pcm.count;
     xSemaphoreGive(s_pcm_lock);
     ESP_LOGW(TAG, "session restart %u/%u after %s: the new session hears the turn again "
-             "(%u ms replayed, %u ms queued)", (unsigned)s_restarts, (unsigned)SESSION_RESTARTS_MAX,
-             why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U));
-    /* The phrase cannot be checked right away: take it as meant for the box
-     * rather than lose what is being said. */
-    confirm_wake_locked();
-    if (box_status_get(NULL) != KBX_HOST_LISTENING) box_status_set(KBX_HOST_WAKE);
+             "(%u ms replayed, %u ms queued%s)", (unsigned)s_restarts, (unsigned)SESSION_RESTARTS_MAX,
+             why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U),
+             s_wake_silent ? ", still silent until wake_verified" : "");
+    /* Keep s_wake_silent untouched across restarts: never chime or promote an
+     * unverified silent candidate until the server confirms wake_verified or
+     * the person taps. */
+    if (!s_wake_silent && box_status_get(NULL) != KBX_HOST_LISTENING) box_status_set(KBX_HOST_WAKE);
     xSemaphoreGive(s_lock);
 }
 
@@ -2666,14 +2768,16 @@ static bool drain_uplink(void)
     uint32_t revision = s_revision;
     esp_websocket_client_handle_t client = s_client;
     bool transport_gone = !s_client || !s_ws_connected || s_ws_closed;
+    const bool duplex_streaming = audio_aec_active() && s_talk_active && !s_reply_done;
     if (!s_requested || !s_media_ready || !s_client || !s_ws_connected ||
         s_ws_closed || s_suspended || !s_agent_enabled || s_session_revision != s_revision ||
         audio_is_muted()) {
         ok = false;
     /* A sent mode request holds the audio until its receipt; before the
-     * server's "listening" (a wake candidate being verified) it does not. */
-    } else if ((!s_mode_pending || !s_turn_listened) && !s_input_final_received &&
-               !s_reply_started && !s_reply_done &&
+     * server's "listening" (a wake candidate being verified) it does not.
+     * Full-duplex AEC keeps streaming mic PCM through THINKING and SPEAKING. */
+    } else if ((!s_mode_pending || !s_turn_listened) &&
+               (duplex_streaming || (!s_input_final_received && !s_reply_started && !s_reply_done)) &&
                !s_uplink_stopped) {
         xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
         backlog = s_pcm.count;
@@ -2710,10 +2814,13 @@ static bool drain_uplink(void)
             } else if (want_end) {
                 action = SEND_END;
                 /* Reserve and publish before send: a synchronous incoming reply
-                 * must retain its newer SPEAKING/DONE state after send returns. */
+                 * must retain its newer SPEAKING/DONE state after send returns.
+                 * Preserve s_cancel_ack_pending until the server acks or times out. */
                 s_audio_end_sent = true;
                 s_reply_deadline_us = esp_timer_get_time() + TALK_REPLY_US;
-                audio_play_agent_resume();
+                if (!s_cancel_ack_pending) {
+                    audio_play_agent_resume();
+                }
                 box_status_set(KBX_HOST_THINKING);
             }
         }
@@ -2739,7 +2846,8 @@ static bool drain_uplink(void)
      * awaited the WS mutex. Its newer half-duplex state wins, including
      * when that obsolete send fails after the server commits the turn. */
     if (!ok && s_requested && revision == s_revision &&
-        !s_input_final_received && !s_reply_started && !s_reply_done) {
+        ((audio_aec_active() && s_talk_active && !s_reply_done) ||
+         (!s_input_final_received && !s_reply_started && !s_reply_done))) {
         ++s_talk_faults;
         if (action == SEND_BACKLOG) {
             ESP_LOGW(TAG, "uplink backlog: socket not writable for %d ms, %u ms of audio queued; ending the turn",
@@ -2801,6 +2909,13 @@ static void net_ws_task(void *arg)
          * the session still opens, the request deadline below decides. */
         if (s_requested && s_mode_pending && s_mode_sent && s_mode_deadline_us && now >= s_mode_deadline_us)
             reject_pending_mode("mode_timeout");
+        if (s_cancel_ack_pending && s_cancel_ack_deadline_us && now >= s_cancel_ack_deadline_us) {
+            s_cancel_ack_pending = false;
+            s_cancel_drop_turn_end = false;
+            s_cancel_ack_deadline_us = 0;
+            audio_play_agent_resume();
+            ESP_LOGW(TAG, "cancel ack fence expired; resuming downlink");
+        }
         bool silent = s_no_input_deadline_us && !s_input_heard && !s_reply_started &&
             !s_reply_done && now >= s_no_input_deadline_us;
         bool reply_late = s_reply_deadline_us && now >= s_reply_deadline_us;
@@ -2948,7 +3063,7 @@ static void net_ws_task(void *arg)
                         if (s_followups_left) --s_followups_left;
                         ++s_stage;
                         s_followup_turn = true;
-                        capture_next = begin_capture_turn();
+                        capture_next = begin_capture_turn(true);
                         if (capture_next) {
                             int64_t now = esp_timer_get_time();
                             s_t_tap = s_t_listen = now;
@@ -2969,7 +3084,7 @@ static void net_ws_task(void *arg)
                     } else if (action == KBX_VOICE_REPLY_CLOSE) {
                         cancel_request();
                     } else if (action == KBX_VOICE_REPLY_LISTEN) {
-                        capture_next = begin_capture_turn();
+                        capture_next = begin_capture_turn(true);
                         if (capture_next) {
                             ESP_LOGI(TAG, "follow-up listening (silence limit=%u s)",
                                 (unsigned)(TALK_NO_INPUT_US / 1000000));
@@ -3119,11 +3234,13 @@ bool net_ws_talk_connecting(void)
 
 void net_ws_talk_cancel(void)
 {
+    /* Silence local speaker output immediately (<20 ms) before acquiring WS locks. */
+    audio_play_agent_holdoff();
     if (!s_lock) return;
     control_lock();
     cancel_request();
     downlink_reset();
-    audio_play_agent_flush();
+    audio_play_agent_holdoff();
     box_status_set(KBX_HOST_IDLE);
     control_unlock();
 }
@@ -3160,7 +3277,7 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     s_close_code = 0;
     int64_t tap = esp_timer_get_time();
     s_wake_silent = wake && wake->silent;
-    if (!begin_capture_turn()) {
+    if (!begin_capture_turn(true)) {
         s_wake_silent = false;
         control_unlock();
         return false;
@@ -3290,22 +3407,120 @@ bool net_ws_talk_barge_in(uint32_t mute_epoch, const net_ws_wake_t *wake)
     return false;
 }
 
+bool net_ws_barge_in_cancel(uint32_t mute_epoch, const int16_t *preroll, size_t preroll_frames)
+{
+    audio_play_agent_holdoff();
+    if (!s_lock || !s_client_lock) return false;
+    control_lock();
+    bool reusable = s_requested && s_media_ready && s_turn_listened &&
+        s_client && s_ws_connected && !s_ws_closed && !s_suspended &&
+        s_agent_enabled && !audio_is_muted() && !s_switch_pending &&
+        !s_restart_pending && s_talk_task &&
+        (mute_epoch == 0 || audio_observer_epoch_current(mute_epoch));
+    if (!reusable) {
+        control_unlock();
+        return false;
+    }
+    /* If a previous capture worker is mid-exit (s_capture_running && !s_talk_active),
+     * wait briefly for it to finish stopping so we can cleanly start capture with
+     * pre-roll rather than stranding a stopped worker. */
+    if (s_capture_running && !s_talk_active) {
+        for (int wait = 0; wait < 10 && s_capture_running && !s_talk_active; ++wait) {
+            xSemaphoreGive(s_lock);
+            vTaskDelay(pdMS_TO_TICKS(5));
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+        }
+        if (s_capture_running && !s_talk_active) {
+            control_unlock();
+            return false;
+        }
+    }
+    esp_websocket_client_handle_t client = s_client;
+    uint32_t revision = s_revision;
+    const int64_t ack_deadline = esp_timer_get_time() + INT64_C(2000000);
+    /* Start buffering live mic speech + pre-roll BEFORE the synchronous WS send
+     * so no speech is lost while {"type":"cancel"} is in flight. Because
+     * s_client_lock stays held across the send, drain_uplink() cannot transmit
+     * any buffered PCM until {"type":"cancel"} has already gone on the wire. */
+    bool start_task = false;
+    if (!s_capture_running) {
+        if (!begin_capture_turn(false)) {
+            control_unlock();
+            return false;
+        }
+        if (preroll && preroll_frames) {
+            size_t frames = preroll_frames;
+            if (frames > KBX_VOICE_BUFFER_FRAMES) frames = KBX_VOICE_BUFFER_FRAMES;
+            xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
+            for (size_t i = 0; i < frames; ++i) {
+                kbx_voice_buffer_push_preroll(&s_pcm,
+                    preroll + i * PCM_DSP_OUTPUT_SAMPLES_20MS);
+            }
+            xSemaphoreGive(s_pcm_lock);
+        }
+        start_task = true;
+    } else {
+        /* Capture is already actively running (full-duplex AEC): keep it live
+         * and reset reply state for the interrupting utterance. */
+        s_reply_started = false;
+        s_reply_done = false;
+        s_output_seen = false;
+        s_reply_deadline_us = 0;
+        s_idle_since_us = 0;
+        s_expects_reply = -1;
+        s_out_tail[0] = 0;
+        s_input_final_received = false;
+        s_audio_end_sent = false;
+        s_uplink_stopped = false;
+        s_no_input_deadline_us = esp_timer_get_time() + no_input_us();
+        s_request_deadline_us = esp_timer_get_time() + s_talk_max_us;
+        downlink_reset();
+        box_status_set(KBX_HOST_LISTENING);
+    }
+    /* Arm the cancel-ack fence AFTER begin_capture_turn() and BEFORE releasing
+     * s_lock for the WS send, so a fast server ack clears it cleanly and stale
+     * downlink audio/turn_end from the cancelled reply is dropped. */
+    audio_play_agent_holdoff();
+    s_cancel_ack_pending = true;
+    s_cancel_drop_turn_end = true;
+    s_cancel_ack_deadline_us = ack_deadline;
+    if (start_task) {
+        xTaskNotifyGive(s_talk_task);
+    }
+    /* Release s_lock across the WS send (lock order: client -> state). */
+    xSemaphoreGive(s_lock);
+    static const char CANCEL[] = "{\"type\":\"cancel\"}";
+    bool sent = esp_websocket_client_send_text(client, CANCEL, (int)(sizeof(CANCEL) - 1U),
+                                               pdMS_TO_TICKS(500)) == (int)(sizeof(CANCEL) - 1U);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool still_ok = sent && s_requested && s_media_ready && !s_ws_closed &&
+        s_client == client && s_revision == revision && !s_suspended &&
+        s_agent_enabled && !audio_is_muted() &&
+        (mute_epoch == 0 || audio_observer_epoch_current(mute_epoch));
+    if (!still_ok) {
+        s_cancel_ack_pending = false;
+        s_cancel_drop_turn_end = false;
+        s_cancel_ack_deadline_us = 0;
+        control_unlock();
+        return false;
+    }
+    ESP_LOGI(TAG, "in-session barge-in cancel sent (%u ms preroll)",
+             (unsigned)(preroll_frames * 20U));
+    control_unlock();
+    return true;
+}
+
 bool net_ws_talk_toggle(void)
 {
     if (!s_lock) return false;
     if (net_ws_wake_confirm()) return true;
     control_lock();
-    if (s_requested && (s_conversation || s_mode_pending)) {
+    if (s_requested && (s_conversation || s_mode_pending ||
+                        !s_talk_active || s_input_final_received ||
+                        s_audio_end_sent || s_reply_started)) {
+        audio_play_agent_holdoff();
         cancel_request();
         downlink_reset();
-        audio_play_agent_flush();
-        box_status_set(KBX_HOST_IDLE);
-        control_unlock();
-        return false;
-    }
-    if (s_requested && !s_talk_active && !s_media_ready) {
-        /* Third tap while the committed turn still connects: abort it. */
-        cancel_request();
         box_status_set(KBX_HOST_IDLE);
         control_unlock();
         return false;

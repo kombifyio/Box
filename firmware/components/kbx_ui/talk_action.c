@@ -47,6 +47,11 @@ void talk_action_tap(void)
         ESP_LOGI(TAG, "tap -> talk stop");
         return;
     }
+    if (net_ws_request_active()) {
+        stop_playback();
+        ESP_LOGI(TAG, "tap -> cancel request");
+        return;
+    }
     if (net_ws_talk_toggle()) {
         ESP_LOGI(TAG, "tap -> talk start");
         return;

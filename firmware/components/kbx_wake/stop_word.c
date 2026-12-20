@@ -19,22 +19,23 @@
 #include "freertos/task.h"
 
 #include "audio.h"
+#include "box_status.h"
 #include "net_ws.h"
 #include "stop_word.h"
 #include "wakeword_mww.h"
 
 static const char *TAG = "kbx_stop";
 
-/* 0.50 (the model's own cutoff) fired on the reply's echo residue and cut
- * replies short; a hit also needs voice evidence below. */
-#define STOP_CUTOFF        0.70f
+/* Clean 1x observer audio (no 14x uplink clipping) lets the stop model run near
+ * its trained 0.50 cutoff while still filtering echo residue during playback. */
+#define STOP_CUTOFF        0.55f
 #define STOP_VOICE_US      (2000LL * 1000)   /* voice over the residue this recently */
 #define STOP_REFRACTORY_US (1500LL * 1000)
-/* Ducking: a frame well over the reply's average echo residue is most
- * likely a voice in the room; the reply drops 12 dB for DUCK_MS so the word
- * comes through. KBX duck <dB> tunes the margin, 0 turns it off. */
+/* Ducking: a frame over the reply's frozen echo-residue floor is most likely a
+ * voice in the room; the reply drops 12 dB for DUCK_MS so the word comes
+ * through. KBX duck <dB> tunes the margin, 0 turns it off. */
 #define DUCK_MS            1300U
-static volatile float s_duck_margin_db = 15.0f;
+static volatile float s_duck_margin_db = 6.0f;
 
 extern const uint8_t kbx_mww_stop_start[], kbx_mww_stop_end[];
 
@@ -42,9 +43,17 @@ static uint32_t s_hits, s_frames, s_ducks, s_rejected;
 static int64_t s_voice_us;   /* last frame clearly over the echo residue */
 static bool s_ready;
 
+static bool speaker_playing(void)
+{
+    return audio_is_speaking() || !audio_play_agent_idle();
+}
+
 static bool reply_playing(void)
 {
-    return audio_aec_active() && (audio_is_speaking() || !audio_play_agent_idle());
+    if (!audio_aec_active() || audio_is_muted()) return false;
+    return speaker_playing() ||
+           (net_ws_request_active() &&
+            (!net_ws_talk_active() || box_status_get(NULL) == KBX_HOST_THINKING));
 }
 
 static void stop_task(void *arg)
@@ -60,30 +69,42 @@ static void stop_task(void *arg)
     audio_observer_t *obs = NULL;
     while (!m || !obs) {
         if (!m && mww_create(&md, STOP_CUTOFF, &m) != ESP_OK) m = NULL;
-        if (!obs) obs = audio_observer_create_16k();
+        if (!obs) {
+            obs = audio_observer_create_16k();
+            /* Unboosted 1x gain: microWakeWord expects natural mic levels, not
+             * the 14x uplink boost (which clipped speech and broke hits). */
+            if (obs) audio_observer_set_gain_q8(obs, 256U);
+        }
         if (!m || !obs) vTaskDelay(pdMS_TO_TICKS(5000));
     }
     s_ready = true;
-    ESP_LOGI(TAG, "stop word ready (arena %u B used of %u)", (unsigned)mww_arena_used(m),
-             (unsigned)mww_arena_size(m));
+    ESP_LOGI(TAG, "stop word ready (arena %u B used of %u, cutoff %.2f, margin %.1f dB)",
+             (unsigned)mww_arena_used(m), (unsigned)mww_arena_size(m),
+             (double)STOP_CUTOFF, (double)s_duck_margin_db);
 
     bool was_active = false;
+    bool was_playing = false;
+    bool floor_init = false;
     int64_t quiet_until = 0;
-    float floor_db = 0.0f;
+    float floor_db = -80.0f;
     static audio_observer_frame_t frame;
     for (;;) {
         const bool active = reply_playing();
         if (!active) {
             was_active = false;
+            was_playing = false;
+            floor_init = false;
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
         if (!was_active) {
-            /* fresh start for each reply: no audio from before it */
+            /* fresh start for each turn: no audio from before it */
             audio_observer_reset_16k(obs);
             mww_reset(m);
             was_active = true;
-            floor_db = 0.0f;
+            was_playing = false;
+            floor_init = false;
+            floor_db = -80.0f;
         }
         const esp_err_t err = audio_observer_read_16k(obs, &frame);
         if (err == ESP_ERR_NOT_FOUND) {
@@ -92,27 +113,47 @@ static void stop_task(void *arg)
         }
         if (err != ESP_OK) continue;
         s_frames++;
-        /* average echo residue: ~1 s exponential mean of the frame level */
+        const bool playing = speaker_playing();
+        if (playing != was_playing) {
+            /* Reinitialize the echo-residue baseline on THINKING <-> SPEAKING
+             * transitions so a quiet THINKING floor does not mistake sustained
+             * playback residue for continuous speech. */
+            was_playing = playing;
+            floor_init = false;
+            floor_db = -80.0f;
+        }
+        /* Track the echo-residue / ambient floor slowly during spikes so
+         * speaking "Stop" does not pull it up while sustained residue still
+         * converges. */
         uint64_t e = 0;
         const int n = (int)(sizeof(frame.samples) / sizeof(frame.samples[0]));
         for (int i = 0; i < n; i++) e += (uint64_t)((int32_t)frame.samples[i] * frame.samples[i]);
         const float db = e ? 10.0f * log10f((float)e / (float)n / (32768.0f * 32768.0f)) : -100.0f;
-        floor_db = floor_db == 0.0f ? db : floor_db + 0.05f * (db - floor_db);
         const float margin = s_duck_margin_db;
-        if (margin > 0.0f && db > floor_db + margin) {
-            audio_duck(DUCK_MS);
-            s_ducks++;
+        const bool voice_spike = floor_init && margin > 0.0f && db > floor_db + margin;
+        if (voice_spike) {
+            if (playing) {
+                audio_duck(DUCK_MS);
+                s_ducks++;
+            }
             s_voice_us = esp_timer_get_time();
+            floor_db += 0.005f * (db - floor_db);
+        } else if (!floor_init) {
+            floor_db = db;
+            floor_init = true;
+        } else {
+            floor_db += 0.05f * (db - floor_db);
         }
         bool hit = false;
         if (mww_feed(m, frame.samples, (int)(sizeof(frame.samples) / sizeof(frame.samples[0])), &hit) < 0) {
             mww_reset(m);
             continue;
         }
-        if (!hit || esp_timer_get_time() < quiet_until) continue;
-        quiet_until = esp_timer_get_time() + STOP_REFRACTORY_US;
-        if (esp_timer_get_time() - s_voice_us > STOP_VOICE_US) {
-            /* the model heard "stop" but nobody spoke over the reply */
+        const int64_t now = esp_timer_get_time();
+        if (!hit || now < quiet_until) continue;
+        quiet_until = now + STOP_REFRACTORY_US;
+        if (playing && margin > 0.0f && now - s_voice_us > STOP_VOICE_US) {
+            /* the model heard "stop" during playback but nobody spoke over the reply */
             s_rejected++;
             ESP_LOGI(TAG, "\"Stop\" ignored (score %.2f, no voice over the reply)", (double)mww_hit_mean(m));
             mww_reset(m);
@@ -120,6 +161,8 @@ static void stop_task(void *arg)
         }
         s_hits++;
         ESP_LOGI(TAG, "\"Stop\" heard (score %.2f) -> reply stopped", (double)mww_hit_mean(m));
+        /* Cut local playback immediately (<20 ms) before session cancel/teardown. */
+        audio_play_agent_holdoff();
         net_ws_talk_cancel();
         mww_reset(m);
     }
