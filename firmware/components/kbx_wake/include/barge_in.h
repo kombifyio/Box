@@ -72,6 +72,61 @@
 /* One barge-in per utterance: no second one inside this window. */
 #define KBX_BARGE_REFRACTORY_US ((int64_t)2000 * 1000)
 
+/* Adaptive ambient noise-floor tracker for SNR-relative wake arbitration and
+ * noise-floor-aware barge-in gating across quiet bedrooms and noisy kitchens. */
+typedef struct {
+    bool initialized;
+    float floor_dbfs;
+} kbx_noise_floor_t;
+
+static inline void kbx_noise_floor_reset(kbx_noise_floor_t *nf)
+{
+    if (!nf) return;
+    nf->initialized = false;
+    nf->floor_dbfs = -65.0f;
+}
+
+/* Computes frame RMS in dBFS (-96..0) for S16 LE mono PCM. */
+static inline float kbx_barge_rms_dbfs(const int16_t *pcm, int samples)
+{
+    if (!pcm || samples <= 0) return -96.0f;
+    double sum = 0.0;
+    for (int i = 0; i < samples; ++i) {
+        const double s = (double)pcm[i] / 32768.0;
+        sum += s * s;
+    }
+    const double rms = sqrt(sum / (double)samples);
+    if (rms <= 1e-5) return -96.0f;
+    const float db = (float)(20.0 * log10(rms));
+    return db < -96.0f ? -96.0f : db;
+}
+
+/* Updates ambient noise floor (fast downward decay, slow upward adaptation when
+ * idle; frozen during active speech) and returns SNR in dB above the floor.
+ * Rejects non-finite observations and initializes only from idle audio. */
+static inline float kbx_noise_floor_observe(kbx_noise_floor_t *nf, float rms_dbfs, bool speech_active)
+{
+    if (!nf || !isfinite(rms_dbfs)) return 0.0f;
+    if (rms_dbfs < -96.0f) rms_dbfs = -96.0f;
+    if (rms_dbfs > 0.0f) rms_dbfs = 0.0f;
+    if (!nf->initialized) {
+        if (speech_active) {
+            return rms_dbfs - nf->floor_dbfs;
+        }
+        float init = rms_dbfs;
+        if (init < -78.0f) init = -78.0f;
+        if (init > -24.0f) init = -24.0f;
+        nf->floor_dbfs = init;
+        nf->initialized = true;
+    } else if (!speech_active) {
+        const float alpha = (rms_dbfs < nf->floor_dbfs) ? 0.12f : 0.04f;
+        nf->floor_dbfs = nf->floor_dbfs * (1.0f - alpha) + rms_dbfs * alpha;
+        if (nf->floor_dbfs < -78.0f) nf->floor_dbfs = -78.0f;
+        if (nf->floor_dbfs > -22.0f) nf->floor_dbfs = -22.0f;
+    }
+    return rms_dbfs - nf->floor_dbfs;
+}
+
 typedef enum {
     KBX_BARGE_NONE = 0,
     KBX_BARGE_DUCK,     /* a voice is over the reply: duck it and keep measuring */
