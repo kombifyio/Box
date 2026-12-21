@@ -789,6 +789,11 @@ static bool begin_capture_turn(bool play_cue)
     s_reply_started = false;
     s_reply_done = false;
     s_output_seen = false;
+    s_turn_acted = false;
+    s_restarts = 0;
+    s_restart_pending = false;
+    s_restart_kind = KBX_VOICE_ERR_NONE;
+    s_restart_at_us = 0;
     s_idle_since_us = 0;
     s_reply_deadline_us = 0;
     s_input_heard = false;
@@ -2606,7 +2611,7 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
     s_active = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     int64_t now = esp_timer_get_time();
-    ++s_restarts;
+    if (s_restarts < UINT8_MAX) ++s_restarts;
     s_restart_pending = false;
     s_restart_kind = KBX_VOICE_ERR_NONE;
     /* A held limit backs off (1, 2, 4, then 8 s) so a soft quota is never
@@ -2620,7 +2625,7 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
     const bool held = kbx_voice_error_holds_turn(cause.kind);
     int64_t spacing = s_restarts == 1 ? INT64_C(250000) : INT64_C(1000000);
     if (held) {
-        int shift = s_restarts - 1;
+        int shift = s_restarts > 0 ? (int)s_restarts - 1 : 0;
         if (shift > 3) shift = 3;
         spacing = HELD_RETRY_MIN_US << shift;
         if (spacing > HELD_RETRY_MAX_US) spacing = HELD_RETRY_MAX_US;
@@ -2660,10 +2665,17 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
     size_t replay = kbx_voice_buffer_rewind(&s_pcm);
     size_t queued = s_pcm.count;
     xSemaphoreGive(s_pcm_lock);
-    ESP_LOGW(TAG, "session restart %u/%u after %s: the new session hears the turn again "
-             "(%u ms replayed, %u ms queued%s)", (unsigned)s_restarts, (unsigned)SESSION_RESTARTS_MAX,
-             why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U),
-             s_wake_silent ? ", still silent until wake_verified" : "");
+    if (held) {
+        ESP_LOGW(TAG, "session restart %u (held) after %s: the new session hears the turn again "
+                 "(%u ms replayed, %u ms queued%s)", (unsigned)s_restarts,
+                 why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U),
+                 s_wake_silent ? ", still silent until wake_verified" : "");
+    } else {
+        ESP_LOGW(TAG, "session restart %u/%u after %s: the new session hears the turn again "
+                 "(%u ms replayed, %u ms queued%s)", (unsigned)s_restarts, (unsigned)SESSION_RESTARTS_MAX,
+                 why && why[0] ? why : "close", (unsigned)(replay * 20U), (unsigned)(queued * 20U),
+                 s_wake_silent ? ", still silent until wake_verified" : "");
+    }
     /* Keep s_wake_silent untouched across restarts: never chime or promote an
      * unverified silent candidate until the server confirms wake_verified or
      * the person taps. */
@@ -2698,6 +2710,11 @@ static void route_switch_to_companion(void)
     s_reply_started = false;
     s_reply_done = false;
     s_output_seen = false;
+    s_turn_acted = false;
+    s_restarts = 0;
+    s_restart_pending = false;
+    s_restart_kind = KBX_VOICE_ERR_NONE;
+    s_restart_at_us = 0;
     s_idle_since_us = 0;
     s_expects_reply = -1;
     s_out_tail[0] = 0;
@@ -2992,12 +3009,23 @@ static void net_ws_task(void *arg)
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 bool prepared_retry = s_used_prepared && !s_start_sent && !s_retry_cold && !s_restart_pending;
                 char why[sizeof(s_restart_why)];
-                strlcpy(why, s_restart_pending ? s_restart_why : (timeout ? "ws_timeout" : "ws_closed"),
-                        sizeof(why));
-                const kbx_voice_error_kind_t cause_kind =
-                    s_restart_pending ? s_restart_kind : KBX_VOICE_ERR_NONE;
+                const int ws_status = s_ws_err_status;
+                const char *fallback_why = timeout ? "ws_timeout" :
+                    ws_status > 0 ? "ws_upgrade" : "ws_closed";
+                strlcpy(why, s_restart_pending ? s_restart_why : fallback_why, sizeof(why));
+                kbx_voice_error_kind_t cause_kind = KBX_VOICE_ERR_NONE;
+                if (s_restart_pending) {
+                    cause_kind = s_restart_kind;
+                } else if (!timeout && ws_status > 0) {
+                    cause_kind = ws_status == 410 ? KBX_VOICE_ERR_SERVICE :
+                        ws_status == 401 ? KBX_VOICE_ERR_UNKNOWN :
+                        kbx_voice_error_classify(ws_status, "ws_upgrade", NULL);
+                }
                 bool restart = !prepared_retry &&
-                    (s_restart_pending || restart_allowed_locked(why, NULL));
+                    (s_restart_pending ||
+                     (cause_kind != KBX_VOICE_ERR_NONE
+                          ? restart_allowed_kind_locked(why, cause_kind)
+                          : restart_allowed_locked(why, NULL)));
                 if (!restart) s_restart_pending = false;
                 xSemaphoreGive(s_lock);
                 if (restart) {

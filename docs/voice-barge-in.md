@@ -7,8 +7,10 @@ may not observe while a reply plays (`wakeword.c` `may_observe`) and the spoken
 "Stop" (`stop_word.c`) needs the canceller.
 
 `components/kbx_wake/barge_in.c` now barges in by voice on that board without a
-canceller. It only ever hands the person's speech to the ordinary barge-in path
-(`net_ws_talk_barge_in`); nothing on the device refuses or ends a turn.
+canceller. It stops local playback immediately and hands the person's speech to
+the open session via fast in-session `{"type":"cancel"}`
+(`net_ws_barge_in_cancel`, falling back to `net_ws_talk_start_for_wakeword` if
+the socket is not open); nothing on the device refuses or ends a turn.
 
 ## How it decides
 
@@ -22,8 +24,8 @@ the person does:
 
 | Stage | Trigger | Effect |
 | --- | --- | --- |
-| duck | `8` consecutive frames (`160 ms`) at least `8 dB` over the expected echo | the reply drops `12 dB` for `1300 ms` (`audio_duck`) |
-| interrupt | `12` more such frames (`240 ms`) over the ducked reply **and** a microphone that did not fall with the duck | playback stops, a new turn starts, the `1.2 s` pre-roll of what the person already said goes with it |
+| duck | `5` frames (`100 ms`, up to `2` consonant/plosive dip frames tolerated) at least `6 dB` over the expected echo | the reply drops `12 dB` for `1300 ms` (`audio_duck`) |
+| interrupt | `6` more such frames (`120 ms`, dip-tolerant) over the ducked reply **and** a microphone that did not fall with the duck | playback stops, in-session cancel starts the new turn, the `1.2 s` pre-roll of what the person already said goes with it |
 
 The duck is what makes this safe, and the second half of the trigger is what
 makes the duck safe: the reply's own echo falls the whole `12 dB` with the
@@ -43,8 +45,8 @@ Guardrails in `components/kbx_wake/include/barge_in.h`:
 
 - `KBX_BARGE_SETTLE_US` (`300 ms`): nothing is decided right after a reply
   starts, because the played level lags the first echo.
-- `KBX_BARGE_FLOOR_DBFS` (`-45 dBFS`): a quiet room is not a voice, also in a
-  pause between sentences.
+- `KBX_BARGE_FLOOR_DBFS` (`-55 dBFS` at 1x unboosted observer gain): a quiet
+  room is not a voice, also in a pause between sentences.
 - `KBX_BARGE_REFRACTORY_US` (`2 s`): one barge-in per utterance.
 - Nothing acts while the microphone is muted (the observer's mute epoch), and
   nothing acts where `audio_aec_active()` is true: the RLCD 4.2 keeps the wake
@@ -62,8 +64,8 @@ interrupts, only the spoken pre-roll is dropped.
 bench, then keep the default in `barge_in.h` if it matches.
 
 1. Flash a build with `KBX_VOICE_BARGE_IN` (both release profiles select it).
-2. `KBX barge?` — expect `ready=1 applies=1`, the defaults (`coupling=15.0 dB`,
-   `margin=8.0 dB`, `floor=-45 dBFS`, `preroll=1200 ms`) and zeroed counters.
+2. `KBX barge?` — expect `ready=1 applies=1`, the defaults (`coupling=24.0 dB`,
+   `margin=6.0 dB`, `floor=-55 dBFS`, `preroll=1200 ms`) and zeroed counters.
 3. Start a long agent reply in a quiet room, nobody speaking. Every duck logs
    `voice over the reply: mic .. dBFS, playback .. dBFS, excess .. dB`; a
    correctly calibrated box stays silent here. `KBX barge?` must keep

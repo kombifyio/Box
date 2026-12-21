@@ -102,8 +102,8 @@ typedef struct {
     const char *power_off, *powering_off;
     const char *followups, *followups_off;
     const char *power_confirm;
-    const char *companion, *busy;
-    const char *limit, *right, *consent, *expired;
+    const char *companion;
+    const char *right, *consent, *expired;
 } strings_t;
 
 static const strings_t DE = {
@@ -122,8 +122,8 @@ static const strings_t DE = {
     .wake = "Weckwort", .wake_off = "Aus", .say_fmt = "Sag \"%s\" oder tippe",
     .followups = "Nachfragen", .followups_off = "Aus",
     .power_confirm = "Wirklich ausschalten?",
-    .companion = "Frage den Companion …", .busy = "Anderes Gespräch läuft noch",
-    .limit = "Limit vorerst erreicht", .right = "Sprache nicht im Tarif",
+    .companion = "Frage den Companion …",
+    .right = "Sprache nicht im Tarif",
     .consent = "Sprache in der App erlauben", .expired = "Sitzung abgelaufen",
 };
 
@@ -143,8 +143,8 @@ static const strings_t EN = {
     .wake = "Wake word", .wake_off = "Off", .say_fmt = "Say \"%s\" or tap",
     .followups = "Follow-ups", .followups_off = "Off",
     .power_confirm = "Power off now?",
-    .companion = "Asking Companion …", .busy = "Another conversation running",
-    .limit = "Limit reached for now", .right = "Voice is not in this plan",
+    .companion = "Asking Companion …",
+    .right = "Voice is not in this plan",
     .consent = "Allow voice in the app", .expired = "Session expired",
 };
 
@@ -714,8 +714,10 @@ static const char *error_text(const strings_t *s, const char *code, kbx_voice_er
     case KBX_VOICE_ERR_OFFLINE: return s->offline;
     case KBX_VOICE_ERR_SIGNIN: return s->signin;
     case KBX_VOICE_ERR_SERVICE: return s->service;
-    case KBX_VOICE_ERR_LIMIT: return s->limit;
-    case KBX_VOICE_ERR_BUSY: return s->busy;
+    /* LIMIT and BUSY are never refusal cards on the edge (D-2026-12-09-02
+     * rule 2): c6_voice.c holds the turn and retries instead. */
+    case KBX_VOICE_ERR_LIMIT:
+    case KBX_VOICE_ERR_BUSY: return s->connecting;
     case KBX_VOICE_ERR_RIGHT: return s->right;
     case KBX_VOICE_ERR_CONSENT: return s->consent;
     case KBX_VOICE_ERR_EXPIRED: return s->expired;

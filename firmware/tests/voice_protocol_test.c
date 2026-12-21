@@ -256,6 +256,10 @@ static void limit_classes_are_held(void)
     kbx_voice_error_from_http(409,
         "{\"error\":{\"code\":\"per_device_limit_exceeded\",\"class\":\"limit\"}}", &e);
     assert(kbx_voice_error_holds_turn(e.kind));
+    /* HTTP 429 / 402 during a WebSocket upgrade are also held limits (never
+     * dropped after 3 restarts or turned into a refusal card). */
+    assert(kbx_voice_error_holds_turn(kbx_voice_error_classify(429, "ws_upgrade", NULL)));
+    assert(kbx_voice_error_holds_turn(kbx_voice_error_classify(402, "ws_upgrade", NULL)));
     /* A refusal the person must act on keeps its card. */
     kbx_voice_error_set_served(&e, "permission_denied", "right");
     assert(!kbx_voice_error_holds_turn(e.kind));

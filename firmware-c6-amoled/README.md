@@ -29,7 +29,7 @@ ESP-Brookesia phone demo (drawing, recorder and music apps).
 | Concern | S3 Box | C6 AMOLED |
 | --- | --- | --- |
 | Memory | 8 MB PSRAM | 512 KB SRAM only |
-| Turn | full-duplex, capture starts at the tap into a PSRAM FIFO | half-duplex; capture starts at the tap or wake word into a static 32 KB IMA-ADPCM FIFO (~4 s), decoded back to PCM for the uplink |
+| Turn | full-duplex, capture starts at the tap into a PSRAM FIFO | half-duplex; capture starts at the tap or wake word into a static 52 KB IMA-ADPCM FIFO (~6.5 s, 324 frames) with a non-destructive rewind/replay cursor, decoded back to PCM for the uplink |
 | Audio | ES7210 + ES8311, 48 kHz USB audio | ES8311 only, I2S re-clocked per direction (16 kHz up, 24 kHz down) |
 | USB | TinyUSB UAC + CDC | USB-Serial/JTAG console, no USB audio |
 | UI | baked Aura Orb layers in PSRAM | same palette and rosette as plain LVGL widgets |
@@ -53,8 +53,10 @@ smaller auth work buffers) only when `CONFIG_SPIRAM` is off,
 After a reply whose SpeechKit `turn_end` carries `expects_reply: true` (or,
 when the server sends no flag, whose last sentence ends in a question mark)
 the box listens again on the same session and socket, without a tap, up to
-`assist.max_followups` turns (0 to 3, default 3, persisted; Settings,
-`KBX followups <0-3>` or the account document). This is the S3 rule
+`assist.max_followups` autonomous stages (0 to 3, default 3, persisted; Settings,
+`KBX followups <0-3>` or the account document); a stage in which the person spoke
+always gets the next one when the reply expects an answer, so the budget never
+refuses or cuts off a spoken turn (D-2026-12-09-02 rule 2). This is the S3 rule
 (`firmware/components/kbx_voice/net_ws.c`, `followup_wanted_locked`).
 
 Half-duplex shape of a turn: listen, uplink, think, play the reply, close the
@@ -75,8 +77,10 @@ session-bound receipts:
   reply without a wake word, no stage limit, 15 s of silence ends it; mode
   `oneshot` ends the conversation and the usual follow-up rule applies again.
   A tap opens the session in this mode (`front_door.mode`): it starts the Voice
-  Agent. A wake word starts Assist: a quick answer, at most three rounds, and no
-  question after closing words ("Danke", "Das war's", "Nein", "Ende").
+  Agent. A wake word starts Assist: a quick answer with no question after
+  closing words ("Danke", "Das war's", "Nein", "Ende"), where
+  `assist.max_followups` bounds only autonomous stages and never cuts off a
+  spoken turn.
 - `route_switch` (`to: agent`, `utterance`): the box stops the quick session,
   opens the Companion route for this turn only (history, then a registered
   `kombify-agent` session; the saved settings are untouched), sends the
@@ -85,9 +89,31 @@ session-bound receipts:
   ring buffer is released before the Companion session is minted, as at a turn
   start.
 
-An account that already runs its maximum of conversations gets the localized
-`per_user_limit_exceeded` sentence on the screen (the pill says "Anderes
-Gespräch läuft noch").
+Quota, budget, rate and concurrent-conversation limits (`KBX_VOICE_ERR_LIMIT`,
+`KBX_VOICE_ERR_BUSY`, `per_user_limit_exceeded` / `per_device_limit_exceeded`)
+never show a refusal card and never end the conversation (D-2026-12-09-02 rule
+2). Whether a limit arrives at HTTP history/session creation, WebSocket upgrade,
+before `listening`, or in-band while listening before an answer starts, the box
+retries with 1/2/4/8 s spacing up to the 120 s turn deadline (checked before
+each attempt) and refreshes the access token if it approaches expiry during a
+long hold:
+
+- **Capture and replay hold (~6.5 s / 52 KB ADPCM):** sent frames of the active
+  stage stay retained in the static 52 KB IMA-ADPCM FIFO (324 x 20 ms frames,
+  ~6.5 s) behind a non-destructive rewind cursor (matching the S3 replay model
+  within C6's SRAM budget). On an in-band held limit before output starts, the
+  box rewinds the retained frames and replays the stage on a fresh session
+  (keeping live capture running if the person is still speaking; if an utterance
+  exceeds the ~6.5 s FIFO hold capacity, the oldest retained frames are evicted
+  first while keeping the newest audio, and if nothing was retained the
+  microphone reopens cleanly). If a held limit arrives after output has started,
+  that reply ends cleanly without a refusal card and the conversation stays
+  open.
+- **Companion history reuse:** on a `route_switch`, the Assist history POST
+  reuses a stable `Idempotency-Key` until it succeeds, and once created the same
+  history ID is reused across held-limit retries (retrying only the voice
+  session mint and re-sending the held utterance) so a long hold never creates
+  orphan empty chats.
 
 ## Screen
 
