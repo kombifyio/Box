@@ -16,6 +16,7 @@
 #include "cloud_auth.h"
 #include "bt_radio.h"
 #include "display.h"
+#include "first_setup.h"
 #include "fw_ota.h"
 #include "battery.h"
 #include "barge_in.h"
@@ -164,6 +165,13 @@ void app_main(void)
     if (net_ws_init() != ESP_OK) {
         ESP_LOGW(TAG, "net_ws init failed - standalone voice unavailable");
     }
+    /* Freshly flashed from the browser: Wi-Fi and the account link wait in
+     * the kbx_setup partition. Before lan_pair_init, which looks for a
+     * Homelab server only while none is set. */
+    const bool first_setup = first_setup_begin();
+    if (first_setup && net_ws_use_cloud() != ESP_OK) {
+        ESP_LOGW(TAG, "first setup: the voice service could not be selected");
+    }
     /* Homelab: no server stored -> find one over DNS-SD and pair with a
      * device token (code on the display, operator approves). Own task. */
     if (lan_pair_init() != ESP_OK) {
@@ -172,6 +180,9 @@ void app_main(void)
     /* Local wake word: tap-only when the model cannot load. */
     if (wakeword_init() != ESP_OK) {
         ESP_LOGW(TAG, "local wake word unavailable - tap to talk remains available");
+    }
+    if (first_setup && wakeword_set_enabled(true) != ESP_OK) {
+        ESP_LOGW(TAG, "first setup: the wake word could not be turned on");
     }
     /* Account device settings (wake word from Companion Studio): sync state. */
     if (device_config_init() != ESP_OK) {

@@ -47,6 +47,17 @@ Guardrails in `components/kbx_wake/include/barge_in.h`:
   starts, because the played level lags the first echo.
 - `KBX_BARGE_FLOOR_DBFS` (`-55 dBFS` at 1x unboosted observer gain): a quiet
   room is not a voice, also in a pause between sentences.
+- `KBX_BARGE_ROOM_MARGIN_DB` (`8 dB`): a voice stands over the room itself. The
+  detector already listens between the question and the first word of the reply,
+  where no playback explains what the microphone hears; it learns the room's
+  level there, so a fan or a server next to the box does not interrupt every
+  reply before it starts. `KBX barge?` shows the learned level as `room=`.
+- `KBX_BARGE_CLIP_DBFS` (`-1 dBFS`): the box's own speaker at full volume
+  overdrives the microphone beside it. Such a frame shows neither a level nor a
+  fall with the duck, so it is no sign of a person; a tap still stops the reply.
+- `KBX_BARGE_DUCK_LAG_US` (`240 ms`): the dip reaches the microphone only once
+  the speaker and I2S buffers have played out. The confirmation counts from
+  there; before that every frame is still the reply at full level.
 - `KBX_BARGE_REFRACTORY_US` (`2 s`): one barge-in per utterance.
 - Nothing acts while the microphone is muted (the observer's mute epoch), and
   nothing acts where `audio_aec_active()` is true: the RLCD 4.2 keeps the wake
@@ -65,7 +76,8 @@ bench, then keep the default in `barge_in.h` if it matches.
 
 1. Flash a build with `KBX_VOICE_BARGE_IN` (both release profiles select it).
 2. `KBX barge?` — expect `ready=1 applies=1`, the defaults (`coupling=24.0 dB`,
-   `margin=6.0 dB`, `floor=-55 dBFS`, `preroll=1200 ms`) and zeroed counters.
+   `margin=6.0 dB`, `floor=-55 dBFS`, `preroll=1200 ms`), `room=0 dBFS` (no reply
+   yet) and zeroed counters.
 3. Start a long agent reply in a quiet room, nobody speaking. Every duck logs
    `voice over the reply: mic .. dBFS, playback .. dBFS, excess .. dB`; a
    correctly calibrated box stays silent here. `KBX barge?` must keep

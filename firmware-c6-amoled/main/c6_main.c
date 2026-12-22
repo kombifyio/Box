@@ -19,9 +19,19 @@
 #include "c6_voice.h"
 #include "c6_wake.h"
 #include "cloud_auth.h"
+#include "first_setup.h"
+#include "fw_update_manifest.h"
 #include "net_wifi.h"
 
 static const char *TAG = "kombify_box_c6";
+
+/* The board this image is for, at the same fixed offset as in the S3 images
+ * (fw_update_manifest.h): the release tooling refuses an image without it. */
+const __attribute__((section(".rodata_custom_desc"))) fw_image_board_t kbx_image_board = {
+    .magic = FW_IMAGE_BOARD_MAGIC,
+    .version = FW_IMAGE_BOARD_VERSION,
+    .board = C6_BOARD_ID,
+};
 
 extern const uint8_t kbx_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t kbx_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
@@ -52,7 +62,7 @@ static void log_heap(const char *stage)
 void app_main(void)
 {
     const esp_app_desc_t *app = esp_app_get_description();
-    ESP_LOGI(TAG, "kombify box C6 %s (%s)", app->version, app->project_name);
+    ESP_LOGI(TAG, "kombify box C6 %s (%s) board=%s", app->version, app->project_name, kbx_image_board.board);
 
     /* The expander powers the amplifier on by default; silence it first. */
     ESP_ERROR_CHECK(bsp_i2c_init());
@@ -62,6 +72,8 @@ void app_main(void)
     ESP_ERROR_CHECK(net_wifi_init());
     log_heap("wifi");
     ESP_ERROR_CHECK(cloud_auth_init());
+    /* Freshly flashed from the browser: joins Wi-Fi and links by itself. */
+    (void)first_setup_begin();
     ESP_ERROR_CHECK(c6_audio_init());
     ESP_ERROR_CHECK(c6_voice_init());
     c6_edge_init();

@@ -294,7 +294,7 @@ static void barge_in_decision(void)
     frame[7] = -32768;
     assert(kbx_barge_dbfs(frame, 320) == 0.0f);
 
-    kbx_barge_t s;
+    kbx_barge_t s = {0};
     int64_t now = 0;
     unsigned i;
     const float coupling = KBX_BARGE_COUPLING_DB;
@@ -325,13 +325,19 @@ static void barge_in_decision(void)
             KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
     }
 
+    /* A speaker at full volume overdrives the microphone, ducked or not. */
+    barge_rearm(&s, &now);
+    for (i = 0; i < 200; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, 0.0f, played, now) == KBX_BARGE_NONE);
+    }
+
     /* A person 20 dB over the echo ducks the reply after 8 frames ... */
     barge_rearm(&s, &now);
     for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
         assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
     }
     assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
-    now += 20000;
+    now += KBX_BARGE_DUCK_LAG_US;
     /* ... and then stops: what is left falls the whole 12 dB with the ducked
      * playback, so the confirmation explains it as echo and nothing interrupts. */
     for (i = 0; i < 200; ++i, now += 20000) {
@@ -346,7 +352,7 @@ static void barge_in_decision(void)
         assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
     }
     assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
-    now += 20000;
+    now += KBX_BARGE_DUCK_LAG_US;
     for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
         assert(kbx_barge_step(&s, coupling, echo + 20.0f,
             played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
@@ -370,7 +376,9 @@ static void barge_in_decision(void)
     now += 20000;
     for (i = 0; i < 400; ++i, now += 20000) {
         const float drop = now < duck_end ? KBX_BARGE_DUCK_DB : 0.0f;
-        kbx_barge_action_t act = kbx_barge_step(&s, biased, echo - drop,
+        /* The microphone hears the duck later than the reference shows it. */
+        const bool heard = now < duck_end && now >= duck_end - KBX_BARGE_DUCK_US + KBX_BARGE_DUCK_LAG_US;
+        kbx_barge_action_t act = kbx_barge_step(&s, biased, echo - (heard ? KBX_BARGE_DUCK_DB : 0.0f),
             played - drop, now);
         assert(act != KBX_BARGE_COMMIT);
         if (act == KBX_BARGE_DUCK) duck_end = now + KBX_BARGE_DUCK_US;
@@ -404,7 +412,7 @@ static void barge_in_decision(void)
         assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
     }
     assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
-    now += 20000;
+    now += KBX_BARGE_DUCK_LAG_US;
     /* Two voice frames, a brief dip, then remaining commit frames still commit. */
     assert(kbx_barge_step(&s, coupling, echo + 20.0f, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
     now += 20000;
@@ -436,7 +444,7 @@ static void barge_in_decision(void)
         assert(kbx_barge_step(&s, coupling, echo + 12.0f, played, now) == KBX_BARGE_NONE);
     }
     assert(kbx_barge_step(&s, coupling, echo + 12.0f, played, now) == KBX_BARGE_DUCK);
-    now += 20000;
+    now += KBX_BARGE_DUCK_LAG_US;
     for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
         assert(kbx_barge_step(&s, coupling, echo + 12.0f,
             played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
@@ -450,6 +458,31 @@ static void barge_in_decision(void)
     assert(kbx_barge_step(&s, coupling, echo + 40.0f, played, now) == KBX_BARGE_NONE);
     assert(kbx_barge_step(&s, coupling, echo, played, now + 20000) == KBX_BARGE_NONE);
     assert(s.run == 0);
+    now += 40000;
+
+    /* A loud room (a fan beside the box) while the reply is on its way: nothing
+     * plays yet, so only the room itself tells it from a voice. */
+    const float fan = KBX_BARGE_FLOOR_DBFS + 14.0f;
+    kbx_barge_listen_to_room(&s);
+    kbx_barge_arm(&s, now);
+    for (i = 0; i < 500; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, fan + (float)(i % 5U) - 2.0f,
+            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+    }
+    /* A person who goes on talking in that room still gets in. */
+    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, fan + 16.0f,
+            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, fan + 16.0f,
+        KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_DUCK);
+    now += KBX_BARGE_DUCK_LAG_US;
+    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, coupling, fan + 16.0f,
+            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+    }
+    assert(kbx_barge_step(&s, coupling, fan + 16.0f,
+        KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_COMMIT);
 }
 
 int main(void)

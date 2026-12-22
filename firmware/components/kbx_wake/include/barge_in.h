@@ -18,7 +18,7 @@
  *     (audio_duck). A real voice elsewhere in the room keeps its level; the
  *     echo falls with the duck.
  *  2. COMMIT - KBX_BARGE_COMMIT_FRAMES more such frames over the ducked reply,
- *     and (the independent half) a microphone that did NOT fall with the duck:
+ *     counted once the duck can be heard at the microphone, and (the independent half) a microphone that did NOT fall with the duck:
  *     the box's own echo drops KBX_BARGE_DUCK_DB with the playback it comes
  *     from, a person in the room keeps their level. Self-echo therefore cannot
  *     reach this stage even when the coupling constant is wrong, which is what
@@ -49,6 +49,15 @@
 #define KBX_BARGE_MARGIN_DB     6.0f
 /* Nothing quieter than this (at 1x observer gain) is a person in front of the box. */
 #define KBX_BARGE_FLOOR_DBFS    (-55.0f)
+/* How far a voice must stand over the room itself (a fan, a server, traffic),
+ * learned while nothing plays. Between the question and the first word of the
+ * reply there is no echo to compare with: without this a room louder than the
+ * floor above interrupts every reply before it starts. */
+#define KBX_BARGE_ROOM_MARGIN_DB 8.0f
+/* From here the microphone is overdriven, by the box's own loud speaker beside
+ * it: the level no longer says how loud the sound is, nor whether it fell with
+ * the duck, so such a frame is no sign of a person. */
+#define KBX_BARGE_CLIP_DBFS     (-1.0f)
 /* A frame without any playback reads as this (no echo to explain). */
 #define KBX_BARGE_SILENCE_DBFS  (-100.0f)
 /* The reference follows the codec with a lag: no decision before this. */
@@ -67,6 +76,10 @@
  * 12 dB, a person in the room does not. */
 #define KBX_BARGE_DUCK_DB       12.0f
 #define KBX_BARGE_CONFIRM_DB    6.0f
+/* The duck reaches the microphone late: samples already in the speaker buffer
+ * (128 ms) and in the I2S buffers of both directions still play and return at
+ * full level. Until then a frame says nothing about who is talking. */
+#define KBX_BARGE_DUCK_LAG_US   ((int64_t)240 * 1000)
 /* Speech handed to the new turn: KBX_BARGE_PREROLL_FRAMES x 20 ms. */
 #define KBX_BARGE_PREROLL_FRAMES 60U
 /* One barge-in per utterance: no second one inside this window. */
@@ -141,6 +154,7 @@ typedef struct {
     bool ducked;          /* the reply is currently ducked */
     float duck_mic_db;    /* microphone level that tripped the duck */
     int64_t duck_until_us;/* when the duck expires and stage 1 re-arms */
+    kbx_noise_floor_t room; /* the room without a voice; outlives reset and arm */
 } kbx_barge_t;
 
 /* S16 mono frame -> dBFS. Peak, exactly the measure the playback VU below
@@ -178,6 +192,13 @@ static inline void kbx_barge_reset(kbx_barge_t *s)
     s->duck_until_us = 0;
 }
 
+/* A new reply window: the person has just finished, so the next frame without
+ * playback is the room. Until then the level of the last window stands. */
+static inline void kbx_barge_listen_to_room(kbx_barge_t *s)
+{
+    s->room.initialized = false;
+}
+
 static inline void kbx_barge_arm(kbx_barge_t *s, int64_t now_us)
 {
     s->armed = true;
@@ -198,6 +219,9 @@ static inline kbx_barge_action_t kbx_barge_step(kbx_barge_t *s, float coupling_d
     float mic_dbfs, float playback_dbfs, int64_t now_us)
 {
     if (!s->armed) return KBX_BARGE_NONE;
+    if (playback_dbfs <= KBX_BARGE_SILENCE_DBFS) {
+        (void)kbx_noise_floor_observe(&s->room, mic_dbfs, s->ducked || s->run >= 2U);
+    }
     if (now_us - s->armed_us < KBX_BARGE_SETTLE_US) {
         s->run = 0;
         s->dips = 0;
@@ -214,9 +238,15 @@ static inline kbx_barge_action_t kbx_barge_step(kbx_barge_t *s, float coupling_d
         s->armed_us = now_us;
         return KBX_BARGE_NONE;
     }
+    if (s->ducked && now_us < s->duck_until_us - KBX_BARGE_DUCK_US + KBX_BARGE_DUCK_LAG_US) {
+        return KBX_BARGE_NONE;
+    }
     const float expected = playback_dbfs - coupling_db;
-    bool voice = mic_dbfs >= KBX_BARGE_FLOOR_DBFS &&
-        mic_dbfs >= expected + KBX_BARGE_MARGIN_DB;
+    /* 0 is a room not heard yet: the fixed floor alone decides. */
+    const float room = s->room.floor_dbfs < 0.0f
+        ? s->room.floor_dbfs + KBX_BARGE_ROOM_MARGIN_DB : KBX_BARGE_FLOOR_DBFS;
+    bool voice = mic_dbfs >= KBX_BARGE_FLOOR_DBFS && mic_dbfs >= room &&
+        mic_dbfs >= expected + KBX_BARGE_MARGIN_DB && mic_dbfs < KBX_BARGE_CLIP_DBFS;
     /* The confirmation asks for evidence the first stage cannot produce: the
      * reply's own echo has just fallen KBX_BARGE_DUCK_DB with the playback it
      * came from, so a microphone that fell with it was echo - the coupling

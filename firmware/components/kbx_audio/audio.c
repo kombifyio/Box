@@ -1288,6 +1288,50 @@ static void cue_render(bool start)
              k_cue_style_ids[style], len_ms);
 }
 
+#define AUDIO_CUE_TIMER_RING_BIT (1U << 8)
+
+static void cue_render_timer_ring(void)
+{
+    static int16_t buf[CUE_CHUNK * 2];
+    const audio_cue_style_t style = AUDIO_CUE_STYLE_BELL;
+    const int len_ms = cue_length_ms(style);
+    const int total = (int)(CUE_RATE / 1000U) * len_ms;
+    const int16_t *pcm = cue_pcm(style, true);
+    if (!pcm) return;
+    uint32_t warm_ms = 0;
+    if (s_es8311_status == ESP_OK) {
+        if (!s_pa_enabled) warm_ms = CUE_PA_WARM_MS;
+        audio_set_pa(true);
+    }
+    const int pulses = 3;
+    const uint32_t gap_ms = 160U;
+    /* Timer chimes are asynchronous notifications and must never zero captured
+     * microphone audio (no cue_gate_open / cue_gate_extend_to_tail). */
+    if (warm_ms) {
+        memset(buf, 0, sizeof(buf));
+        for (uint32_t ms = 0; ms < warm_ms; ms += 10U) {
+            (void)speaker_process_and_queue(buf, (size_t)CUE_CHUNK * 2U, pdMS_TO_TICKS(40), true);
+        }
+    }
+    for (int pulse = 0; pulse < pulses; pulse++) {
+        for (int pos = 0; pos < total; pos += (int)CUE_CHUNK) {
+            int n = total - pos < (int)CUE_CHUNK ? total - pos : (int)CUE_CHUNK;
+            for (int i = 0; i < n; i++) {
+                buf[2 * i] = pcm[pos + i];
+                buf[2 * i + 1] = pcm[pos + i];
+            }
+            (void)speaker_process_and_queue(buf, (size_t)n * 2U, pdMS_TO_TICKS(40), true);
+        }
+        if (pulse + 1 < pulses) {
+            memset(buf, 0, sizeof(buf));
+            for (uint32_t ms = 0; ms < gap_ms; ms += 10U) {
+                (void)speaker_process_and_queue(buf, (size_t)CUE_CHUNK * 2U, pdMS_TO_TICKS(40), true);
+            }
+        }
+    }
+    ESP_LOGI(TAG, "timer ring chime played (%d pulses, bell %d ms)", pulses, len_ms);
+}
+
 static void cue_task(void *arg)
 {
     (void)arg;
@@ -1299,6 +1343,7 @@ static void cue_task(void *arg)
         /* Both requested before the task ran: start first, then end. */
         if (bits & (1U << AUDIO_CUE_LISTEN_START)) cue_render(true);
         if (bits & (1U << AUDIO_CUE_LISTEN_END)) cue_render(false);
+        if (bits & AUDIO_CUE_TIMER_RING_BIT) cue_render_timer_ring();
     }
 }
 
@@ -1766,6 +1811,14 @@ void audio_play_ready_chime(void)
 {
     /* No boot tone: on this codec/PA path the first I2S TX buffer can stay
      * audible if the host has not started a real playback stream yet. */
+}
+
+void audio_play_timer_chime(void)
+{
+    if (!s_cue_task) return;
+    /* Dedicated timer alert through the audio cue playback task; plays even
+     * when listening earcons are switched off. */
+    xTaskNotify(s_cue_task, AUDIO_CUE_TIMER_RING_BIT, eSetBits);
 }
 
 #define TEST_TONE_HZ 880.0f

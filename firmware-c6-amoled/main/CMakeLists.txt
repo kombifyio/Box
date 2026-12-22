@@ -8,6 +8,8 @@ idf_component_register(
     SRCS "c6_main.c" "c6_audio.c" "c6_voice.c" "c6_ui.c" "c6_console.c" "c6_wake.c" "c6_power.c" "c6_edge.c" "c6_sd.c"
          "${kbx_shared}/kbx_core/cloud_auth.c"
          "${kbx_shared}/kbx_core/display_design.c"
+         "${kbx_shared}/kbx_core/first_setup.c"
+         "${kbx_shared}/kbx_core/secure_zero.c"
          "${kbx_shared}/kbx_net/net_wifi.c"
          "${kbx_shared}/kbx_voice/session_url.c"
          "${kbx_shared}/kbx_wake/wakeword_mww.cc"
@@ -17,7 +19,7 @@ idf_component_register(
          "${kbx_shared}/kbx_ui/assets/fonts/kbx_lat_16.c"
          "${kbx_shared}/kbx_ui/assets/fonts/kbx_lat_20.c"
          "${kbx_shared}/kbx_ui/assets/fonts/kbx_lat_28.c"
-    INCLUDE_DIRS "." "${kbx_shared}/kbx_core/include" "${kbx_shared}/kbx_net/include"
+    INCLUDE_DIRS "." "${kbx_shared}/kbx_core" "${kbx_shared}/kbx_core/include" "${kbx_shared}/kbx_net/include"
                  "${kbx_shared}/kbx_voice" "${kbx_shared}/kbx_voice/include" "${kbx_shared}/kbx_wake"
                  "${kbx_shared}/kbx_ui"
     REQUIRES esp_driver_gpio fatfs vfs esp_driver_i2c esp_driver_i2s esp_driver_usb_serial_jtag esp_ringbuf esp_timer

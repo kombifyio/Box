@@ -1,9 +1,13 @@
 # Name,   Type, SubType, Offset,   Size
 # OTA layout (B5): two 6M app slots plus otadata, so boxes in the field can be
 # updated with esp_https_ota. USB-JTAG flashing remains the recovery path.
+# nvs_keys is reserved for encrypted NVS (docs/at-rest-credentials.md) and
+# unused until then; kbx_setup carries the first setup (docs/first-install.md).
 nvs,      data, nvs,     0x9000,   24K
 otadata,  data, ota,     0xf000,   8K
 phy_init, data, phy,     0x11000,  4K
+nvs_keys, data, nvs_keys,0x12000,  4K
+kbx_setup,data, 0x40,    0x13000,  4K
 ota_0,    app,  ota_0,   0x20000,  6M
 ota_1,    app,  ota_1,   0x620000, 6M
 spiffs,   data, spiffs,  0xc20000, 3968K

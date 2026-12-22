@@ -43,6 +43,7 @@ uint32_t audio_speaker_level(void); // 0..100
 uint32_t audio_volume(void);      // 0..100
 bool audio_speaker_ready(void);
 void audio_play_ready_chime(void);
+void audio_play_timer_chime(void);
 void audio_play_test_tone(void);
 void audio_play_agent_test_tone(void);
 void audio_log_mic_status(void);

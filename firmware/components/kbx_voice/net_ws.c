@@ -365,6 +365,297 @@ static uint8_t s_stage;             /* 0 = the tap/wake turn, 1.. = follow-ups *
 static bool s_followup_turn;        /* the current capture is a follow-up */
 static int8_t s_expects_reply = -1; /* server signal this turn: -1 none, 0, 1 */
 static char s_out_tail[8];          /* last bytes of the agent's output text */
+
+/* Built-in edge device utility timers (D-2026-12-20-02): serialized through a
+ * dedicated FreeRTOS actor task so WebSocket device_action handlers and
+ * esp_timer expiry callbacks never race on mutable timer slots. Each armed
+ * timer packs its immutable (slot_idx, 28-bit generation) by value inside the
+ * esp_timer callback argument (zero mutable token pool, zero heap allocation);
+ * stale expiry events are discarded, local and server timer_ring notifications
+ * are deduplicated by timer ID, and capacity matches server admission (8). */
+#define KBX_LOCAL_TIMERS_MAX   8U
+#define KBX_TIMER_RANG_RING    16U
+#define KBX_TIMER_ID_LEN       24U
+#define KBX_TIMER_GEN_MASK     0x0FFFFFFFU
+
+typedef enum {
+    KBX_TMR_CMD_SET = 1,
+    KBX_TMR_CMD_CANCEL,
+    KBX_TMR_CMD_RING,
+    KBX_TMR_EVT_EXPIRED,
+} kbx_timer_msg_kind_t;
+
+typedef struct {
+    kbx_timer_msg_kind_t kind;
+    char id[KBX_TIMER_ID_LEN];
+    int duration_sec;
+    bool all;
+    uint8_t slot_idx;
+    uint32_t generation;
+} kbx_timer_msg_t;
+
+typedef struct {
+    bool active;
+    uint32_t generation;
+    char id[KBX_TIMER_ID_LEN];
+    esp_timer_handle_t handle;
+} kbx_local_timer_t;
+
+static QueueHandle_t s_timer_q;
+static kbx_local_timer_t s_local_timers[KBX_LOCAL_TIMERS_MAX];
+static uint32_t s_timer_next_gen = 1U;
+static char s_rang_timer_ids[KBX_TIMER_RANG_RING][KBX_TIMER_ID_LEN];
+static size_t s_rang_timer_cursor;
+
+static uint32_t kbx_timer_alloc_gen(void)
+{
+    s_timer_next_gen = (s_timer_next_gen + 1U) & KBX_TIMER_GEN_MASK;
+    if (s_timer_next_gen == 0U) s_timer_next_gen = 1U;
+    return s_timer_next_gen;
+}
+
+static bool kbx_timer_was_rang(const char *id)
+{
+    if (!id || !id[0]) return false;
+    for (size_t i = 0; i < KBX_TIMER_RANG_RING; ++i) {
+        if (s_rang_timer_ids[i][0] && !strcmp(s_rang_timer_ids[i], id)) return true;
+    }
+    return false;
+}
+
+static void kbx_timer_mark_rang(const char *id)
+{
+    if (!id || !id[0]) return;
+    if (kbx_timer_was_rang(id)) return;
+    snprintf(s_rang_timer_ids[s_rang_timer_cursor], KBX_TIMER_ID_LEN, "%s", id);
+    s_rang_timer_cursor = (s_rang_timer_cursor + 1U) % KBX_TIMER_RANG_RING;
+}
+
+static void kbx_timer_clear_rang(const char *id)
+{
+    if (!id || !id[0]) return;
+    for (size_t i = 0; i < KBX_TIMER_RANG_RING; ++i) {
+        if (s_rang_timer_ids[i][0] && !strcmp(s_rang_timer_ids[i], id)) {
+            s_rang_timer_ids[i][0] = '\0';
+        }
+    }
+}
+
+static void kbx_timer_disarm_slot(kbx_local_timer_t *slot)
+{
+    if (!slot) return;
+    if (slot->handle) {
+        (void)esp_timer_stop(slot->handle);
+        (void)esp_timer_delete(slot->handle);
+        slot->handle = NULL;
+    }
+    slot->active = false;
+    slot->id[0] = '\0';
+    slot->generation = kbx_timer_alloc_gen();
+}
+
+static void kbx_local_timer_cb(void *arg)
+{
+    if (!s_timer_q) return;
+    uintptr_t packed = (uintptr_t)arg;
+    kbx_timer_msg_t msg = {
+        .kind = KBX_TMR_EVT_EXPIRED,
+        .slot_idx = (uint8_t)(packed & 0x0FU),
+        .generation = (uint32_t)((packed >> 4) & KBX_TIMER_GEN_MASK),
+    };
+    (void)xQueueSend(s_timer_q, &msg, 0);
+}
+
+static void kbx_timer_task(void *arg)
+{
+    (void)arg;
+    kbx_timer_msg_t msg;
+    for (;;) {
+        if (xQueueReceive(s_timer_q, &msg, portMAX_DELAY) != pdTRUE) continue;
+        switch (msg.kind) {
+        case KBX_TMR_CMD_SET: {
+            if (msg.duration_sec <= 0 || msg.duration_sec > 86400) break;
+            int chosen = -1;
+            for (size_t i = 0; i < KBX_LOCAL_TIMERS_MAX; ++i) {
+                if (msg.id[0] && s_local_timers[i].active && !strcmp(s_local_timers[i].id, msg.id)) {
+                    chosen = (int)i;
+                    break;
+                }
+                if (chosen < 0 && !s_local_timers[i].active) chosen = (int)i;
+            }
+            if (chosen < 0) {
+                ESP_LOGW(TAG, "local voice timer rejected: all %u slots active (id=%s)",
+                         (unsigned)KBX_LOCAL_TIMERS_MAX, msg.id);
+                break;
+            }
+            kbx_local_timer_t *slot = &s_local_timers[chosen];
+            kbx_timer_disarm_slot(slot);
+            kbx_timer_clear_rang(msg.id);
+            uint32_t gen = slot->generation;
+            uintptr_t packed = (((uintptr_t)(gen & KBX_TIMER_GEN_MASK)) << 4) | ((uintptr_t)chosen & 0x0FU);
+            esp_timer_create_args_t args = {
+                .callback = kbx_local_timer_cb,
+                .arg = (void *)packed,
+                .name = "kbx_vtmr",
+            };
+            if (esp_timer_create(&args, &slot->handle) != ESP_OK) {
+                slot->handle = NULL;
+                ESP_LOGW(TAG, "local voice timer create failed: id=%s", msg.id);
+                break;
+            }
+            snprintf(slot->id, sizeof(slot->id), "%s", msg.id);
+            slot->active = true;
+            uint64_t us = (uint64_t)msg.duration_sec * 1000000ULL;
+            if (esp_timer_start_once(slot->handle, us) != ESP_OK) {
+                kbx_timer_disarm_slot(slot);
+                ESP_LOGW(TAG, "local voice timer start failed: id=%s", msg.id);
+            } else {
+                ESP_LOGI(TAG, "local voice timer armed: slot=%d gen=%lu id=%s sec=%d",
+                         chosen, (unsigned long)gen, slot->id, msg.duration_sec);
+            }
+            break;
+        }
+        case KBX_TMR_CMD_CANCEL: {
+            for (size_t i = 0; i < KBX_LOCAL_TIMERS_MAX; ++i) {
+                if (!s_local_timers[i].active) continue;
+                if (msg.all || (msg.id[0] && !strcmp(s_local_timers[i].id, msg.id))) {
+                    ESP_LOGI(TAG, "local voice timer cancelled: slot=%u id=%s",
+                             (unsigned)i, s_local_timers[i].id);
+                    kbx_timer_disarm_slot(&s_local_timers[i]);
+                }
+            }
+            break;
+        }
+        case KBX_TMR_EVT_EXPIRED: {
+            if (msg.slot_idx >= KBX_LOCAL_TIMERS_MAX) break;
+            kbx_local_timer_t *slot = &s_local_timers[msg.slot_idx];
+            if (!slot->active || slot->generation != msg.generation) {
+                /* Stale expiry from a cancelled or re-armed timer slot. */
+                break;
+            }
+            char expired_id[KBX_TIMER_ID_LEN];
+            snprintf(expired_id, sizeof(expired_id), "%s", slot->id);
+            kbx_timer_disarm_slot(slot);
+            if (!kbx_timer_was_rang(expired_id)) {
+                kbx_timer_mark_rang(expired_id);
+                ESP_LOGI(TAG, "local voice timer elapsed: id=%s", expired_id);
+                audio_play_timer_chime();
+            }
+            break;
+        }
+        case KBX_TMR_CMD_RING: {
+            if (msg.id[0] && kbx_timer_was_rang(msg.id)) {
+                /* Already rang locally for this timer ID. */
+                break;
+            }
+            if (msg.id[0]) {
+                for (size_t i = 0; i < KBX_LOCAL_TIMERS_MAX; ++i) {
+                    if (s_local_timers[i].active && !strcmp(s_local_timers[i].id, msg.id)) {
+                        kbx_timer_disarm_slot(&s_local_timers[i]);
+                    }
+                }
+                kbx_timer_mark_rang(msg.id);
+            }
+            ESP_LOGI(TAG, "server voice timer ring: id=%s", msg.id[0] ? msg.id : "?");
+            audio_play_timer_chime();
+            break;
+        }
+        }
+    }
+}
+
+static void kbx_timer_init(void)
+{
+    if (s_timer_q) return;
+    s_timer_q = xQueueCreate(24, sizeof(kbx_timer_msg_t));
+    if (!s_timer_q) {
+        ESP_LOGW(TAG, "local voice timer queue create failed");
+        return;
+    }
+    if (xTaskCreateWithCaps(kbx_timer_task, "kbx_vtmr_act", 3072, NULL, 5, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
+        if (xTaskCreate(kbx_timer_task, "kbx_vtmr_act", 3072, NULL, 5, NULL) != pdPASS) {
+            vQueueDelete(s_timer_q);
+            s_timer_q = NULL;
+            ESP_LOGW(TAG, "local voice timer actor task create failed");
+        }
+    }
+}
+
+static void kbx_handle_device_action(const cJSON *da)
+{
+    if (!cJSON_IsObject(da)) return;
+    const cJSON *jact = cJSON_GetObjectItemCaseSensitive(da, "action");
+    const cJSON *jpay = cJSON_GetObjectItemCaseSensitive(da, "payload");
+    if (!cJSON_IsString(jact) || !jact->valuestring) return;
+    const char *action = jact->valuestring;
+    if (!strcmp(action, "volume_set")) {
+        const cJSON *jpct = cJSON_GetObjectItemCaseSensitive(jpay, "volume_pct");
+        if (cJSON_IsNumber(jpct)) {
+            int pct = jpct->valueint;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            audio_set_volume((uint32_t)pct);
+        }
+    } else if (!strcmp(action, "volume_delta")) {
+        const cJSON *jd = cJSON_GetObjectItemCaseSensitive(jpay, "delta");
+        if (cJSON_IsNumber(jd)) {
+            int delta = jd->valueint;
+            if (delta < -100) delta = -100;
+            if (delta > 100) delta = 100;
+            audio_adjust_volume(delta);
+        }
+    } else if (!strcmp(action, "mute")) {
+        const cJSON *jm = cJSON_GetObjectItemCaseSensitive(jpay, "muted");
+        if (cJSON_IsBool(jm)) {
+            /* Speaker playback mute ONLY — never touch audio_set_local_mute(),
+             * which owns the physical microphone privacy gate. */
+            static uint32_t s_saved_speaker_vol = 70U;
+            if (cJSON_IsTrue(jm)) {
+                uint32_t cur = audio_volume();
+                if (cur > 0U) s_saved_speaker_vol = cur;
+                audio_set_volume(0U);
+            } else if (audio_volume() == 0U) {
+                audio_set_volume(s_saved_speaker_vol > 0U ? s_saved_speaker_vol : 70U);
+            }
+        }
+    } else if (!strcmp(action, "timer_set")) {
+        if (!s_timer_q) return;
+        const cJSON *jsec = cJSON_GetObjectItemCaseSensitive(jpay, "duration_seconds");
+        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(jpay, "id");
+        if (!cJSON_IsNumber(jsec) || jsec->valueint <= 0 || jsec->valueint > 86400) return;
+        kbx_timer_msg_t msg = {
+            .kind = KBX_TMR_CMD_SET,
+            .duration_sec = jsec->valueint,
+        };
+        if (cJSON_IsString(jid) && jid->valuestring) {
+            snprintf(msg.id, sizeof(msg.id), "%s", jid->valuestring);
+        }
+        (void)xQueueSend(s_timer_q, &msg, pdMS_TO_TICKS(50));
+    } else if (!strcmp(action, "timer_cancel")) {
+        if (!s_timer_q) return;
+        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(jpay, "id");
+        const cJSON *jall = cJSON_GetObjectItemCaseSensitive(jpay, "all");
+        const char *tid = (cJSON_IsString(jid) && jid->valuestring) ? jid->valuestring : "";
+        bool all = cJSON_IsTrue(jall);
+        if (!all && !tid[0]) return;
+        kbx_timer_msg_t msg = {
+            .kind = KBX_TMR_CMD_CANCEL,
+            .all = all,
+        };
+        snprintf(msg.id, sizeof(msg.id), "%s", tid);
+        (void)xQueueSend(s_timer_q, &msg, pdMS_TO_TICKS(50));
+    } else if (!strcmp(action, "timer_ring")) {
+        if (!s_timer_q) return;
+        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(jpay, "id");
+        kbx_timer_msg_t msg = {
+            .kind = KBX_TMR_CMD_RING,
+        };
+        if (cJSON_IsString(jid) && jid->valuestring) {
+            snprintf(msg.id, sizeof(msg.id), "%s", jid->valuestring);
+        }
+        (void)xQueueSend(s_timer_q, &msg, pdMS_TO_TICKS(50));
+    }
+}
 /* Two-stage wake word: this turn came from a local wake hit and names its
  * candidate, so the start frame carries it and the pre-roll is in the FIFO.
  * A candidate the server rejects ends the turn without an error card. */
@@ -1617,6 +1908,8 @@ static void handle_ws_text(const char *buf, size_t length)
                 ESP_LOGI(TAG, "tool call: %s", s_tool_name);
             } else if (!strcmp(ev, "tool_result_ack")) {
                 tool_activity(NULL, true);
+            } else if (!strcmp(ev, "device_action")) {
+                kbx_handle_device_action(cJSON_GetObjectItemCaseSensitive(root, "device_action"));
             } else if (!strcmp(type, "output_transcript") || !strcmp(type, "session_end")) {
                 tool_activity(NULL, true);
             } else if (!strcmp(type, "sequence_step")) {
@@ -2003,17 +2296,22 @@ static int build_start_locked(char *start_frame, size_t capacity)
      * transcribes the pre-roll the device just sent and matches the phrase
      * before it connects a provider (voiceagent wake_verify.go). Only the
      * phrase id and the detector score leave the device, no audio here. */
-    char wake_block[128];
+    char wake_block[160];
     wake_block[0] = '\0';
     if (s_wake_turn && s_wake_phrase[0]) {
+        const uint32_t mic_vu = audio_mic_level();
+        const double rms_db = mic_vu > 0U ? 20.0 * log10((double)mic_vu / 100.0) : -60.0;
         snprintf(wake_block, sizeof(wake_block),
-            ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u%s}",
+            ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u,\"rms_db\":%.1f%s}",
             s_wake_phrase, (double)s_wake_score_milli / 1000.0, (unsigned)s_wake_preroll_ms,
-            s_wake_silent ? ",\"silent\":true" : "");
+            rms_db, s_wake_silent ? ",\"silent\":true" : "");
     }
     ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s)", loc,
              voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
              wakeword_phrase_id(wakeword_get_phrase()));
+    const char *caps_block = audio_aec_active()
+        ? ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},\"duplex\":\"full_aec\",\"actions\":[\"timer\",\"volume\",\"mute\"],\"max_local_timers\":8}"
+        : ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},\"duplex\":\"full_energy\",\"actions\":[\"timer\",\"volume\",\"mute\"],\"max_local_timers\":8}";
     if (s_session_agent) { /* only ever set for a Cloud session (bench mock aside) */
         /* No media provider: the server takes the voice model the account
          * (or this device) chose for the bound Companion. The Aura voice is
@@ -2024,7 +2322,7 @@ static int build_start_locked(char *start_frame, size_t capacity)
         return snprintf(start_frame, capacity,
             "{\"type\":\"start\",\"media_transport\":\"websocket\",%s,"
             "\"conversation_control\":{\"version\":1,\"mode\":\"oneshot\"},"
-            "\"activity_detection\":{\"automatic\":true}%s}", lang, wake_block);
+            "\"activity_detection\":{\"automatic\":true}%s%s}", lang, caps_block, wake_block);
     }
     /* Front door: a plain session asks the server to recognise spoken mode
      * commands and Companion requests in the final transcript and to answer
@@ -2039,11 +2337,11 @@ static int build_start_locked(char *start_frame, size_t capacity)
     if (prov[0]) {
         return snprintf(start_frame, capacity,
             "{\"type\":\"start\",\"media_transport\":\"websocket\",\"provider\":\"%s\","
-            "%s,\"activity_detection\":{\"automatic\":true}%s%s}", prov, lang, front_door, wake_block);
+            "%s,\"activity_detection\":{\"automatic\":true}%s%s%s}", prov, lang, front_door, caps_block, wake_block);
     }
     return snprintf(start_frame, capacity,
         "{\"type\":\"start\",\"media_transport\":\"websocket\",%s,"
-        "\"activity_detection\":{\"automatic\":true}%s%s}", lang, front_door, wake_block);
+        "\"activity_detection\":{\"automatic\":true}%s%s%s}", lang, front_door, caps_block, wake_block);
 }
 
 static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -2081,7 +2379,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         uint32_t freeh = esp_get_free_heap_size();
         ESP_LOGI(TAG, "ws connected in %d ms (heap free=%u, delta since open=%d) - sending start",
                  (int)s_ws_dial_ms, (unsigned)freeh, (int)((int64_t)s_heap_at_open - (int64_t)freeh));
-        char start_frame[448];
+        char start_frame[768];
         build_start_locked(start_frame, sizeof(start_frame));
         int sent = s_client ? esp_websocket_client_send_text(s_client, start_frame,
             (int)strlen(start_frame), pdMS_TO_TICKS(2000)) : -1;
@@ -3704,6 +4002,7 @@ esp_err_t net_ws_init(void)
         return ESP_ERR_NO_MEM;
     }
     esp_websocket_client_kbx_set_tls_parent(ws_tls_parent);
+    kbx_timer_init();
     nvs_load();
     if (s_url[0]) {
         ESP_LOGI(TAG, "server from NVS: %s (token %s)", s_url, s_token[0] ? "set" : "missing");

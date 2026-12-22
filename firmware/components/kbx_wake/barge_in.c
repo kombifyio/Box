@@ -186,6 +186,7 @@ static void barge_task(void *arg)
             /* Fresh thinking/reply window: no audio from before it and no
              * decision until the reference has caught up with the first echo. */
             audio_observer_reset_16k(obs);
+            kbx_barge_listen_to_room(&s_state);
             kbx_barge_arm(&s_state, esp_timer_get_time());
             preroll_reset();
             watching = true;
@@ -268,11 +269,11 @@ int barge_in_start(void)
 void barge_in_log(void)
 {
     ESP_LOGI(TAG, "barge-in: ready=%d applies=%d active=%d frames=%u ducks=%u commits=%u refused=%u "
-             "coupling=%.1f dB margin=%.1f dB floor=%.0f dBFS preroll=%u ms",
+             "coupling=%.1f dB margin=%.1f dB floor=%.0f dBFS room=%.0f dBFS preroll=%u ms",
              (int)s_ready, (int)detector_applies(), (int)reply_playing(),
              (unsigned)s_frames, (unsigned)s_ducks, (unsigned)s_commits, (unsigned)s_refused,
              (double)s_coupling_db, (double)KBX_BARGE_MARGIN_DB, (double)KBX_BARGE_FLOOR_DBFS,
-             (unsigned)(PREROLL_FRAMES * 20U));
+             (double)s_state.room.floor_dbfs, (unsigned)(PREROLL_FRAMES * 20U));
 }
 
 void barge_in_set_coupling_db(float db)
