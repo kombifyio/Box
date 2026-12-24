@@ -63,19 +63,20 @@ const groups = {};
 for (const f of files) {
   const img = readPpm(join(dir, f));
   writeFileSync(join(dir, f.replace(/\.ppm$/, ".png")), png(img.w, img.h, img.px));
-  (groups[f.split("-R-")[0].split("-X-")[0]] ||= []).push(img);
+  (groups[f.split(/-[RSX]-/)[0]] ||= []).push(img);
 }
 for (const [loc, imgs] of Object.entries(groups)) {
   const cols = 4,
     pad = 12,
-    cw = 360,
+    cw = Math.max(...imgs.map((img) => img.w)),
+    ch = Math.max(...imgs.map((img) => img.h)),
     rows = Math.ceil(imgs.length / cols);
   const W = cols * (cw + pad) + pad,
-    H = rows * (cw + pad) + pad;
+    H = rows * (ch + pad) + pad;
   const sheet = Buffer.alloc(W * H * 3, 0x18);
   imgs.forEach((img, i) => {
     const ox = pad + (i % cols) * (cw + pad),
-      oy = pad + Math.floor(i / cols) * (cw + pad);
+      oy = pad + Math.floor(i / cols) * (ch + pad);
     for (let y = 0; y < img.h; y++)
       img.px.copy(sheet, ((oy + y) * W + ox) * 3, y * img.w * 3, (y + 1) * img.w * 3);
   });

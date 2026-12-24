@@ -96,10 +96,9 @@ bool net_ws_is_connected(void);
 bool net_ws_ready_for_talk(void);
 bool net_ws_talk_active(void);
 /* Capture starts at the tap into the PSRAM FIFO, so the UI shows Listening
- * at once. Connecting is true only while a governed conversation request
- * awaits its receipt or a committed utterance still awaits media. A second
- * tap commits the utterance (also before media is ready); a further tap
- * while it still connects cancels. */
+ * at once. Connecting is true only while a committed utterance still awaits
+ * media. A second tap commits the utterance (also before media is ready); a
+ * further tap while it still connects cancels. */
 bool net_ws_talk_connecting(void);
 /* Start-only trigger for local activation. A concurrent tap or request is
  * refused rather than toggling or committing that other capture. */
@@ -141,10 +140,8 @@ bool net_ws_talk_toggle(void);
  * meanwhile confirms it (true) and the turn goes on as if tapped. */
 bool net_ws_wake_checking(void);
 bool net_ws_wake_confirm(void);
-/* Queue explicit conversation entry, also usable during a one-shot request.
- * Only the server's scoped acknowledgement enables it. active includes a
- * pending request so tapping Stop can cancel it. No mode survives teardown. */
-bool net_ws_conversation_start(void);
+/* A conversation runs or its request is pending (a tap ends both). Only the
+ * server's scoped acknowledgement enables it; no mode survives teardown. */
 bool net_ws_conversation_active(void);
 /* The server handed this turn to the Companion (front door route_switch):
  * the answer comes from the registered agent route and takes longer. The

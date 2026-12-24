@@ -126,6 +126,9 @@ static SemaphoreHandle_t s_i2s_lock = NULL;
 /* Ducking (audio_duck): the reply plays 12 dB lower until this time, so a
  * spoken "Stop" stands out of the echo residue (stop_word.c). */
 static volatile int64_t s_duck_until_us;
+/* The same for silence (audio_hush): a loud vowel hides a voice even 12 dB
+ * lower (barge_in.c). */
+static volatile int64_t s_hush_until_us;
 
 static esp_err_t s_es7210_status = ESP_ERR_INVALID_STATE;
 static uint8_t s_es7210_addr = 0;
@@ -238,6 +241,21 @@ static void audio_set_pa(bool enabled)
     s_pa_enabled = enabled;
 }
 
+/* Volume in percent for host audio or the agent, with mute, duck and silence. */
+static uint32_t speaker_volume(bool agent_vol)
+{
+    uint32_t vol = (agent_vol ? s_local_mute : s_muted) ? 0 : s_volume;
+    if (vol > 100) {
+        vol = 100;
+    }
+    if (agent_vol) {
+        const int64_t now = esp_timer_get_time();
+        if (now < s_hush_until_us) return 0;
+        if (now < s_duck_until_us) vol /= 4;   /* -12 dB */
+    }
+    return vol;
+}
+
 /* Shared speaker submit for USB host audio AND agent downlink:
  * volume/soft-clip in place, VU/speaking detection, PA enable, then into
  * s_spk_rb. wait_ticks=0 = drop-oldest (USB path, host clocks); >0 = blocking
@@ -253,11 +271,7 @@ static bool speaker_process_and_queue(int16_t *s, size_t n, TickType_t wait_tick
     bool active = false;
     uint32_t peak = 0;
     /* apply volume (simple linear) + detect activity */
-    uint32_t vol = (agent_vol ? s_local_mute : s_muted) ? 0 : s_volume;
-    if (vol > 100) {
-        vol = 100;
-    }
-    if (agent_vol && esp_timer_get_time() < s_duck_until_us) vol /= 4;   /* -12 dB */
+    const uint32_t vol = speaker_volume(agent_vol);
     for (size_t i = 0; i < n; i++) {
         int32_t v = ((int32_t)s[i] * (int32_t)vol * SPK_DIGITAL_GAIN_PERCENT) / 10000;
         if (v > 32767) {
@@ -299,11 +313,7 @@ static bool speaker_process_and_queue(int16_t *s, size_t n, TickType_t wait_tick
 
 static void speaker_apply_gain(int16_t *s, size_t n, bool agent_vol)
 {
-    uint32_t vol = (agent_vol ? s_local_mute : s_muted) ? 0 : s_volume;
-    if (vol > 100) {
-        vol = 100;
-    }
-    if (agent_vol && esp_timer_get_time() < s_duck_until_us) vol /= 4;   /* -12 dB */
+    const uint32_t vol = speaker_volume(agent_vol);
     bool active = false;
     uint32_t peak = 0;
     for (size_t i = 0; i < n; i++) {
@@ -447,6 +457,96 @@ static void spk_writer_task(void *arg)
     }
 }
 
+/* What the speaker plays, copied from the I2S buffers as they finish: the echo
+ * reference of a board without a loopback (barge_in.c). Speaker and microphone
+ * run on one clock, so a microphone frame and the frame played at that moment
+ * keep one distance (s_played_lead) for the whole run; it is read off the two
+ * interrupts. Positions count frames and wrap, so the ring is a power of two. */
+#define I2S_DMA_FRAMES      240U
+#define PLAYED_RING_FRAMES  16384U   /* 341 ms, PSRAM */
+#define PLAYED_LEAD_SETTLE  40U      /* interrupts (200 ms) that must agree */
+#define PLAYED_LEAD_SLACK_US 500
+static int16_t *s_played;
+static volatile uint32_t s_played_frames;   /* finished so far */
+static volatile uint32_t s_played_us;       /* when the last buffer finished */
+static volatile uint32_t s_heard_frames;    /* microphone frames so far ... */
+static volatile uint32_t s_heard_lost;      /* ... and those the broker never got */
+static volatile int32_t s_played_lead;      /* frames */
+static volatile bool s_played_lead_known;
+
+/* Gain that brings the microphones back to their normal level, and the
+ * microphone frame it holds from (mic_near_speaker). */
+static volatile uint32_t s_mic_lift_q8 = 256U;
+static volatile uint32_t s_mic_lift_from;
+static volatile uint32_t s_mic_lift_used_q8 = 256U;   /* what the broker is at */
+
+static bool speaker_played_isr(i2s_chan_handle_t handle, i2s_event_data_t *event, void *ctx)
+{
+    (void)handle;
+    (void)ctx;
+    const int16_t *stereo = event->dma_buf;
+    const uint32_t at = s_played_frames;
+    for (uint32_t i = 0; i < I2S_DMA_FRAMES; ++i) {
+        s_played[(at + i) & (PLAYED_RING_FRAMES - 1U)] = stereo[2U * i];
+    }
+    __atomic_store_n(&s_played_frames, at + I2S_DMA_FRAMES, __ATOMIC_RELEASE);
+    s_played_us = (uint32_t)esp_timer_get_time();
+    return false;
+}
+
+static bool mic_heard_isr(i2s_chan_handle_t handle, i2s_event_data_t *event, void *ctx)
+{
+    (void)handle;
+    (void)event;
+    (void)ctx;
+    static int32_t lead_us, taken_us;
+    static uint32_t agree;
+    s_heard_frames += I2S_DMA_FRAMES;
+    const int32_t now_us = (int32_t)(s_played_frames - s_heard_frames) * 1000 / 48 +
+        (int32_t)((uint32_t)esp_timer_get_time() - s_played_us);
+    if (abs(now_us - lead_us) > PLAYED_LEAD_SLACK_US) {
+        lead_us = now_us;   /* a late interrupt, or a lost buffer: see if it stays */
+        agree = 0;
+    } else if (agree < PLAYED_LEAD_SETTLE && ++agree == PLAYED_LEAD_SETTLE &&
+               (!s_played_lead_known || abs(lead_us - taken_us) > PLAYED_LEAD_SLACK_US)) {
+        taken_us = lead_us;
+        s_played_lead = lead_us * 48 / 1000;
+        s_played_lead_known = true;
+    }
+    return false;
+}
+
+static bool mic_lost_isr(i2s_chan_handle_t handle, i2s_event_data_t *event, void *ctx)
+{
+    (void)handle;
+    (void)event;
+    (void)ctx;
+    s_heard_lost += I2S_DMA_FRAMES;
+    return false;
+}
+
+/* While the reply plays, the microphones run at a lower preamplifier setting:
+ * at the normal one the speaker beside them overdrives them, and what is lost
+ * there neither the echo canceller nor the echo filter brings back. */
+static void mic_near_speaker(bool near)
+{
+    static bool unsure;   /* the last change failed: the setting may be either */
+    uint32_t lift = s_mic_lift_q8;
+    if (near == (lift != 256U) && !unsure) return;
+    if (near && !s_played_lead_known && !audio_aec_active()) return;
+    /* The broker is up to 40 ms behind: it takes one change after the other. */
+    for (unsigned i = 0; i < 10U && s_mic_lift_used_q8 != lift; ++i) vTaskDelay(pdMS_TO_TICKS(10));
+    const esp_err_t err = es7210_min_near_speaker(near, &lift);
+    if (err != ESP_OK) {
+        if (!unsure) ESP_LOGW(TAG, "microphone gain (%s): %s", near ? "reply" : "normal", esp_err_to_name(err));
+        unsure = true;
+        return;
+    }
+    unsure = false;
+    s_mic_lift_from = s_heard_frames;
+    __atomic_store_n(&s_mic_lift_q8, lift, __ATOMIC_RELEASE);
+}
+
 /* Agent downlink: S16 mono from the voice-agent WS -> 48 kHz stereo I2S.
  * Default source is the SpeechKit 24 kHz wire contract (2x upsample).
  * CDC `KBX spkrate 16|24` offers an operator override. Direct I2S, not the
@@ -486,6 +586,7 @@ static void agent_spk_task(void *arg)
                 prev = 0;
                 xSemaphoreGive(s_agent_lock);
                 speaker_ring_flush();
+                mic_near_speaker(true);
                 if (s_es8311_status == ESP_OK) {
                     audio_set_pa(true);
                     vTaskDelay(pdMS_TO_TICKS(15));
@@ -493,6 +594,7 @@ static void agent_spk_task(void *arg)
                 continue;
             }
             xSemaphoreGive(s_agent_lock);
+            mic_near_speaker(false);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -697,6 +799,12 @@ typedef struct {
     volatile uint32_t sequence;
     uint32_t flags;
     size_t frames;
+    uint32_t lift_q8;       /* gain that brings the microphone to its normal level */
+    bool cleaned;           /* by the echo canceller: left = the clean microphone at
+                             * its normal level, right = the microphone as it was,
+                             * which lift_q8 belongs to */
+    bool played_known;
+    uint32_t played_from;   /* s_played position the speaker was at (speaker_played_*) */
     int16_t stereo[CAPTURE_BLOCK_FRAMES * 2U];
 } capture_block_t;
 
@@ -1469,15 +1577,59 @@ static copy_result_t capture_try_copy_block(uint32_t sequence, capture_block_t *
     }
     copy->flags = slot->flags;
     copy->frames = slot->frames;
+    copy->lift_q8 = slot->lift_q8;
+    copy->cleaned = slot->cleaned;
+    copy->played_known = slot->played_known;
+    copy->played_from = slot->played_from;
     memcpy(copy->stereo, slot->stereo, sizeof(copy->stereo));
     const uint32_t after = __atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE);
     xSemaphoreGive(s_capture_ring_lock);
     return after == sequence ? COPY_OK : COPY_MISSING;
 }
 
+/* The microphone at its normal level, whatever the preamplifier was at. */
+static void capture_lift(int16_t *stereo, uint32_t lift_q8)
+{
+    if (lift_q8 == 256U) return;
+    for (size_t i = 0; i < CAPTURE_BLOCK_FRAMES * 2U; ++i) {
+        const int32_t v = (int32_t)(((int64_t)stereo[i] * lift_q8) >> 8);
+        stereo[i] = v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : (int16_t)v;
+    }
+}
+
+#if CONFIG_KBX_AUDIO_AEC
+/* The microphone as it was, on a board whose canceller works with a lower
+ * preamplifier setting: at the normal setting it gets the make-up gain the
+ * clean microphone has, so both have one normal level. */
+static int16_t mic_made_up(int16_t sample, uint32_t lift_q8)
+{
+    if (lift_q8 != 256U) return sample;
+    const int32_t v = (int32_t)sample * KBX_AEC_POST_GAIN_Q8 / 256;
+    return v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : (int16_t)v;
+}
+
+static uint32_t mic_lift_made_up(uint32_t lift_q8)
+{
+    return lift_q8 == 256U ? 256U : lift_q8 * KBX_AEC_POST_GAIN_Q8 / 256U;
+}
+#endif
+
+static void capture_block_lift(capture_block_t *block)
+{
+    if (block->cleaned) {
+        /* Only the clean microphone is for the ordinary readers. */
+        for (size_t i = 0; i < CAPTURE_BLOCK_FRAMES; ++i) block->stereo[2U * i + 1U] = 0;
+    } else {
+        capture_lift(block->stereo, block->lift_q8);
+    }
+    block->lift_q8 = 256U;
+}
+
 static bool capture_copy_block(uint32_t sequence, capture_block_t *copy)
 {
-    return capture_try_copy_block(sequence, copy) == COPY_OK;
+    if (capture_try_copy_block(sequence, copy) != COPY_OK) return false;
+    capture_block_lift(copy);
+    return true;
 }
 
 static esp_err_t capture_wait_for_block(uint32_t sequence,
@@ -1557,18 +1709,34 @@ void audio_tdm_log(void)
  * two blocks are processed together and the cleaned 16 kHz microphone is
  * upsampled back to 48 kHz into the left slot one 20 ms frame later (a
  * constant 20 ms + AEC chunk latency for every consumer). The right slot
- * keeps the loopback. Blocks are only rewritten while the AEC is active. */
+ * gets the microphone as it was, for the detector that hears a voice over the
+ * reply (barge_in.c). Blocks are only rewritten while the AEC is active.
+ *
+ * While a reply plays the microphone runs at a lower setting
+ * (mic_near_speaker). The stage gets it as it is, with the loopback lowered by
+ * as much: the path between the two stays the one it knows. The clean
+ * microphone is lifted afterwards. */
 #define BROKER_AEC_FIFO (PCM_DSP_INPUT_FRAMES_20MS * 3U)
+#define BROKER_AEC_LIFTS 8U
 static int16_t s_aec_pair[PCM_DSP_INPUT_FRAMES_20MS * 2U];
 static size_t s_aec_pair_frames;
 static int16_t s_aec_fifo[BROKER_AEC_FIFO];
 static size_t s_aec_fifo_n = PCM_DSP_INPUT_FRAMES_20MS;   /* prefilled silence */
 static int16_t s_aec_up_prev;
+static EXT_RAM_BSS_ATTR uint32_t s_aec_lifts[BROKER_AEC_LIFTS];   /* of the last blocks, newest first */
 
-static void broker_aec_block(int16_t *stereo, size_t frames)
+static void broker_aec_block(capture_block_t *block)
 {
+    int16_t *stereo = block->stereo;
+    const size_t frames = block->frames;
     if (!s_broker_aec || !audio_aec_active() || frames != CAPTURE_BLOCK_FRAMES) return;
-    memcpy(s_aec_pair + s_aec_pair_frames * 2U, stereo, frames * 2U * sizeof(int16_t));
+    const uint32_t lift_q8 = block->lift_q8;
+    int16_t *pair = s_aec_pair + s_aec_pair_frames * 2U;
+    memcpy(pair, stereo, frames * 2U * sizeof(int16_t));
+    if (lift_q8 != 256U) {
+        for (size_t i = 0; i < frames; ++i)
+            pair[2U * i + 1U] = (int16_t)((int32_t)pair[2U * i + 1U] * 256 / (int32_t)lift_q8);
+    }
     s_aec_pair_frames += frames;
     if (s_aec_pair_frames >= PCM_DSP_INPUT_FRAMES_20MS) {
         s_aec_pair_frames = 0;
@@ -1579,8 +1747,25 @@ static void broker_aec_block(int16_t *stereo, size_t frames)
                                                 s_aec_fifo + s_aec_fifo_n, &s_aec_up_prev);
         }
     }
+    /* What comes out now went in 20 ms and one chunk ago: it takes the lift it
+     * had then. The first of these frames belong to the block before. */
+    memmove(s_aec_lifts + 1, s_aec_lifts, (BROKER_AEC_LIFTS - 1U) * sizeof(s_aec_lifts[0]));
+    s_aec_lifts[0] = lift_q8;
+    const size_t late = PCM_DSP_INPUT_FRAMES_20MS + aec_stage_latency(s_broker_aec) *
+        PCM_DSP_INPUT_FRAMES_20MS / PCM_DSP_OUTPUT_SAMPLES_20MS;
+    size_t ago = late / CAPTURE_BLOCK_FRAMES;
+    if (ago > BROKER_AEC_LIFTS - 2U) ago = BROKER_AEC_LIFTS - 2U;
+    const uint32_t before_q8 = s_aec_lifts[ago + 1U] ? s_aec_lifts[ago + 1U] : 256U;
+    const uint32_t after_q8 = s_aec_lifts[ago] ? s_aec_lifts[ago] : 256U;
     const size_t n = s_aec_fifo_n < frames ? s_aec_fifo_n : frames;
-    for (size_t i = 0; i < frames; ++i) stereo[2U * i] = i < n ? s_aec_fifo[i] : 0;
+    for (size_t i = 0; i < frames; ++i) {
+        const uint32_t out_q8 = i < late % CAPTURE_BLOCK_FRAMES ? before_q8 : after_q8;
+        const int32_t clean = i < n ? (int32_t)(((int64_t)s_aec_fifo[i] * out_q8) >> 8) : 0;
+        stereo[2U * i + 1U] = mic_made_up(stereo[2U * i], lift_q8);
+        stereo[2U * i] = clean > INT16_MAX ? INT16_MAX : clean < INT16_MIN ? INT16_MIN : (int16_t)clean;
+    }
+    block->lift_q8 = mic_lift_made_up(lift_q8);
+    block->cleaned = true;
     memmove(s_aec_fifo, s_aec_fifo + n, (s_aec_fifo_n - n) * sizeof(int16_t));
     s_aec_fifo_n -= n;
 }
@@ -1602,6 +1787,9 @@ static uint32_t capture_ready_sequence(void)
  * publishes it as ready. Runs beside the broker so the I2S reader never
  * waits for ESP-SR (the broker-inline version starved I2S: gaps reset the
  * wake word ~5x per second). PSRAM stack; it never writes flash. */
+static volatile uint32_t s_aec_behind_max;   /* blocks behind the broker ... */
+static volatile uint32_t s_aec_us_max;       /* ... and the longest block, since the last KBX aec? */
+
 static void capture_aec_task(void *arg)
 {
     (void)arg;
@@ -1624,12 +1812,18 @@ static void capture_aec_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
-        if (capture_copy_block(next, &block)) {
-            if (!block.flags) broker_aec_block(block.stereo, block.frames);
+        if (latest - next > s_aec_behind_max) s_aec_behind_max = latest - next;
+        if (capture_try_copy_block(next, &block) == COPY_OK) {
+            const int64_t from_us = esp_timer_get_time();
+            if (!block.flags) broker_aec_block(&block);
+            const uint32_t took_us = (uint32_t)(esp_timer_get_time() - from_us);
+            if (took_us > s_aec_us_max) s_aec_us_max = took_us;
             if (xSemaphoreTake(s_capture_ring_lock, pdMS_TO_TICKS(5)) == pdTRUE) {
                 capture_block_t *slot = &s_capture_ring[next % CAPTURE_RING_BLOCKS];
                 if (__atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE) == next) {
                     memcpy(slot->stereo, block.stereo, sizeof(slot->stereo));
+                    slot->lift_q8 = block.lift_q8;
+                    slot->cleaned = block.cleaned;
                 }
                 xSemaphoreGive(s_capture_ring_lock);
             }
@@ -1653,6 +1847,8 @@ static void capture_broker_task(void *arg)
 #endif
     uint32_t read_errors = 0;
     uint32_t gap_blocks = 0;
+    uint32_t heard = 0;   /* microphone frames read, without the lost ones */
+    uint32_t lift_q8 = 256U;
     int64_t last_diag_us = 0;
 
     for (;;) {
@@ -1668,6 +1864,8 @@ static void capture_broker_task(void *arg)
 #else
         size_t frames = (got / sizeof(int16_t)) / 2U;
 #endif
+        const uint32_t heard_from = heard + s_heard_lost;
+        heard += (uint32_t)frames;
         if (frames > CAPTURE_BLOCK_FRAMES) {
             frames = CAPTURE_BLOCK_FRAMES;
         }
@@ -1699,6 +1897,13 @@ static void capture_broker_task(void *arg)
             memset(slot->stereo, 0, sizeof(slot->stereo));
         }
         slot->frames = frames;
+        const uint32_t set_q8 = __atomic_load_n(&s_mic_lift_q8, __ATOMIC_ACQUIRE);
+        if (set_q8 != lift_q8 && (int32_t)(heard_from - s_mic_lift_from) >= 0) lift_q8 = set_q8;
+        slot->lift_q8 = lift_q8;
+        slot->cleaned = false;
+        s_mic_lift_used_q8 = lift_q8;
+        slot->played_known = s_played_lead_known;
+        slot->played_from = heard_from + (uint32_t)s_played_lead;
         slot->flags = (err == ESP_OK && frames == CAPTURE_BLOCK_FRAMES)
                           ? 0
                           : CAPTURE_BLOCK_FLAG_GAP;
@@ -1775,8 +1980,9 @@ static esp_err_t capture_broker_start(void)
     }
 #if CONFIG_KBX_AUDIO_AEC
     if (s_broker_aec) {
-        if (xTaskCreateWithCaps(capture_aec_task, "kbx_aec", 12288, NULL, CAPTURE_TASK_PRIORITY - 1U, NULL,
-                                MALLOC_CAP_SPIRAM) == pdPASS) {
+        /* Core 0: the wake word and "Stop" need the other one while a reply plays. */
+        if (xTaskCreatePinnedToCoreWithCaps(capture_aec_task, "kbx_aec", 12288, NULL, CAPTURE_TASK_PRIORITY - 1U,
+                                            NULL, 0, MALLOC_CAP_SPIRAM) == pdPASS) {
             s_aec_task_running = true;
         } else {
             ESP_LOGW(TAG, "aec task create failed - half duplex");
@@ -2225,22 +2431,33 @@ bool audio_capture_valid_16k(void)
 struct audio_observer {
     const char *loss;   /* why the last read lost the context (KBX wake?) */
     uint32_t gain_q8;   /* kept across resets; 0 = PCM_DSP_DEFAULT_GAIN_Q8 */
+    bool raw;           /* kept too: reads the microphone as it was (read_echo),
+                         * so it does not wait for the echo canceller */
     uint32_t next_sequence;
     uint32_t mute_epoch;
     pcm_dsp_t dsp;
+    pcm_dsp_t played_dsp;
+    uint32_t played_next;   /* the played frame that continues the last one */
     capture_block_t block;
     int16_t stereo[PCM_DSP_INPUT_FRAMES_20MS * 2U];
 };
+
+static uint32_t observer_ready_sequence(const audio_observer_t *observer)
+{
+    return observer->raw ? __atomic_load_n(&s_capture_latest_sequence, __ATOMIC_ACQUIRE) : capture_ready_sequence();
+}
 
 void audio_observer_reset_16k(audio_observer_t *observer)
 {
     if (!observer) return;
     const uint32_t gain_q8 = observer->gain_q8;
     const char *loss = observer->loss;
+    const bool raw = observer->raw;
     memset(observer, 0, sizeof(*observer));
     observer->gain_q8 = gain_q8;
     observer->loss = loss;
-    uint32_t latest = capture_ready_sequence();
+    observer->raw = raw;
+    uint32_t latest = observer_ready_sequence(observer);
     observer->next_sequence = latest ? capture_sequence_next(latest) : 1;
     observer->mute_epoch = audio_mute_snapshot().epoch;
     pcm_dsp_init(&observer->dsp, gain_q8 ? gain_q8 : PCM_DSP_DEFAULT_GAIN_Q8);
@@ -2259,7 +2476,10 @@ audio_observer_t *audio_observer_create_16k(void)
     if (!s_capture_ring || !s_capture_ring_lock) return NULL;
     audio_observer_t *observer = heap_caps_calloc(1, sizeof(*observer),
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (observer) audio_observer_reset_16k(observer);
+    if (!observer) return NULL;
+    pcm_dsp_init(&observer->played_dsp, 256U);
+    pcm_dsp_set_channel(&observer->played_dsp, PCM_DSP_CHANNEL_LEFT);
+    audio_observer_reset_16k(observer);
     return observer;
 }
 
@@ -2276,7 +2496,31 @@ bool audio_observer_epoch_current(uint32_t epoch)
     return !mute.muted && mute.epoch == epoch;
 }
 
-esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_frame_t *frame)
+/* What the speaker played from the given position on, through the same filter
+ * as the microphone. false: no longer (or not) in the ring. */
+static bool observer_played(audio_observer_t *observer, uint32_t from, audio_observer_echo_t *echo)
+{
+    const uint32_t kept = PLAYED_RING_FRAMES - 2U * I2S_DMA_FRAMES;
+    if (__atomic_load_n(&s_played_frames, __ATOMIC_ACQUIRE) - from > kept) return false;
+    for (uint32_t i = 0; i < PCM_DSP_INPUT_FRAMES_20MS; ++i) {
+        const int16_t v = s_played[(from + i) & (PLAYED_RING_FRAMES - 1U)];
+        observer->stereo[2U * i] = v;
+        observer->stereo[2U * i + 1U] = v;
+    }
+    if (__atomic_load_n(&s_played_frames, __ATOMIC_ACQUIRE) - from > kept) return false;
+    echo->jump = from != observer->played_next;
+    if (echo->jump) {
+        pcm_dsp_init(&observer->played_dsp, 256U);
+        pcm_dsp_set_channel(&observer->played_dsp, PCM_DSP_CHANNEL_LEFT);
+    }
+    observer->played_next = from + PCM_DSP_INPUT_FRAMES_20MS;
+    size_t samples = 0;
+    return pcm_dsp_process_20ms(&observer->played_dsp, observer->stereo, PCM_DSP_INPUT_FRAMES_20MS,
+        echo->played, AUDIO_CAPTURE_16K_FRAME_SAMPLES, &samples, NULL);
+}
+
+static esp_err_t observer_read(audio_observer_t *observer, audio_observer_frame_t *frame,
+                               audio_observer_echo_t *echo)
 {
     if (!frame) return ESP_ERR_INVALID_ARG;
     memset(frame, 0, sizeof(*frame));
@@ -2286,7 +2530,7 @@ esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_fra
         audio_observer_reset_16k(observer);
         return ESP_ERR_INVALID_STATE;
     }
-    uint32_t latest = capture_ready_sequence();
+    uint32_t latest = observer_ready_sequence(observer);
     int32_t distance = (int32_t)(latest - observer->next_sequence);
     if (!latest || distance < (int32_t)(CAPTURE_BLOCKS_PER_20MS - 1U))
         return ESP_ERR_NOT_FOUND;
@@ -2296,13 +2540,23 @@ esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_fra
         return ESP_ERR_INVALID_STATE;
     }
     const uint32_t start = observer->next_sequence;
+    uint32_t played_from = 0;
+    bool played_known = false;
+    uint32_t lift_q8[CAPTURE_BLOCKS_PER_20MS] = {0};
     frame->first_sequence = start;
     for (size_t i = 0; i < CAPTURE_BLOCKS_PER_20MS; ++i) {
         const copy_result_t got = capture_try_copy_block(observer->next_sequence, &observer->block);
-        if (got == COPY_BUSY) {
+        if (echo && i == 0 && got == COPY_OK) {
+            played_from = observer->block.played_from;
+            played_known = s_played && observer->block.played_known;
+        }
+        const bool still_playing = played_known && (int32_t)(played_from + PCM_DSP_INPUT_FRAMES_20MS -
+            __atomic_load_n(&s_played_frames, __ATOMIC_ACQUIRE)) > 0;
+        if (got == COPY_BUSY || still_playing) {
             /* The broker holds the ring (it can be preempted by Wi-Fi or
-             * lwIP under network load): the blocks are still in the ring,
-             * read the same frame again next time. Not a context loss. */
+             * lwIP under network load), or the speaker has not finished the
+             * buffer that belongs to this frame: the blocks are still in the
+             * ring, read the same frame again next time. Not a context loss. */
             observer->next_sequence = start;
             memset(observer->stereo, 0, sizeof(observer->stereo));
             memset(&observer->block, 0, sizeof(observer->block));
@@ -2315,16 +2569,45 @@ esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_fra
             memset(frame, 0, sizeof(*frame));
             return ESP_ERR_INVALID_STATE;
         }
+        lift_q8[i] = observer->block.lift_q8;
+        if (!echo) {
+            capture_block_lift(&observer->block);
+        }
+#if CONFIG_KBX_AUDIO_AEC
+        else {
+            /* The microphone as it was, whether the canceller has been here or not. */
+            int16_t *stereo = observer->block.stereo;
+            for (size_t k = 0; k < CAPTURE_BLOCK_FRAMES; ++k)
+                stereo[2U * k] = observer->block.cleaned ? stereo[2U * k + 1U] : mic_made_up(stereo[2U * k], lift_q8[i]);
+            if (!observer->block.cleaned) lift_q8[i] = mic_lift_made_up(lift_q8[i]);
+        }
+#endif
         memcpy(observer->stereo + i * CAPTURE_BLOCK_FRAMES * 2U,
             observer->block.stereo, sizeof(observer->block.stereo));
         frame->last_sequence = observer->next_sequence;
         observer->next_sequence = capture_sequence_next(observer->next_sequence);
+    }
+    if (echo) {
+        echo->lift_q8 = lift_q8[0];
+        for (size_t i = 1; i < CAPTURE_BLOCKS_PER_20MS; ++i) {
+            if (lift_q8[i] != lift_q8[0]) echo->lift_q8 = 0;
+        }
+        /* The setting changed inside the frame: all of it at the normal level. */
+        for (size_t i = 0; !echo->lift_q8 && i < CAPTURE_BLOCKS_PER_20MS; ++i) {
+            capture_lift(observer->stereo + i * CAPTURE_BLOCK_FRAMES * 2U, lift_q8[i]);
+        }
+        if (!echo->lift_q8) echo->lift_q8 = 256U;
     }
     size_t samples = 0;
     bool valid = pcm_dsp_process_20ms(&observer->dsp, observer->stereo,
         PCM_DSP_INPUT_FRAMES_20MS, frame->samples, AUDIO_CAPTURE_16K_FRAME_SAMPLES,
         &samples, NULL) && samples == AUDIO_CAPTURE_16K_FRAME_SAMPLES &&
         audio_observer_epoch_current(observer->mute_epoch);
+    if (valid && played_known) {
+        echo->known = observer_played(observer, played_from, echo);
+        echo->late = !echo->known;
+        if (!echo->known) memset(echo->played, 0, sizeof(echo->played));
+    }
     memset(observer->stereo, 0, sizeof(observer->stereo));
     memset(&observer->block, 0, sizeof(observer->block));
     if (!valid) {
@@ -2335,6 +2618,21 @@ esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_fra
     }
     frame->mute_epoch = observer->mute_epoch;
     return ESP_OK;
+}
+
+esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_frame_t *frame)
+{
+    return observer_read(observer, frame, NULL);
+}
+
+esp_err_t audio_observer_read_echo_16k(audio_observer_t *observer, audio_observer_frame_t *frame,
+                                       audio_observer_echo_t *echo)
+{
+    if (!echo) return ESP_ERR_INVALID_ARG;
+    memset(echo, 0, sizeof(*echo));
+    echo->lift_q8 = 256U;
+    if (observer) observer->raw = true;
+    return observer_read(observer, frame, echo);
 }
 
 const char *audio_observer_loss_reason(const audio_observer_t *observer)
@@ -2410,7 +2708,7 @@ esp_err_t audio_init(void)
 #else
     i2s_cfg.dma_desc_num = 8;
 #endif
-    i2s_cfg.dma_frame_num = 240;
+    i2s_cfg.dma_frame_num = I2S_DMA_FRAMES;
     /* Fill TX DMA with silence on underrun instead of looping the last
      * descriptor — otherwise the last audio chunk stutters audibly for
      * ~600 ms after every playback stop. */
@@ -2454,6 +2752,15 @@ esp_err_t audio_init(void)
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_tx, &std));
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(s_rx, &std));
 #endif
+    s_played = heap_caps_calloc(PLAYED_RING_FRAMES, sizeof(*s_played), MALLOC_CAP_SPIRAM);
+    if (s_played) {
+        const i2s_event_callbacks_t played = { .on_sent = speaker_played_isr };
+        const i2s_event_callbacks_t heard = { .on_recv = mic_heard_isr, .on_recv_q_ovf = mic_lost_isr };
+        ESP_ERROR_CHECK(i2s_channel_register_event_callback(s_tx, &played, NULL));
+        ESP_ERROR_CHECK(i2s_channel_register_event_callback(s_rx, &heard, NULL));
+    } else {
+        ESP_LOGW(TAG, "no PSRAM for the echo reference: a voice cannot interrupt a reply");
+    }
     ESP_ERROR_CHECK(i2s_channel_enable(s_tx));
     ESP_ERROR_CHECK(i2s_channel_enable(s_rx));
 
@@ -2557,10 +2864,22 @@ void audio_aec_log(void)
 {
     ESP_LOGI(TAG, "aec: enabled=%d active=%d mic=%s stage=%s", (int)s_aec_enabled,
              (int)audio_aec_active(), mic_slot_name(mic_channel_current()), s_broker_aec ? "yes" : "no");
+#if CONFIG_KBX_AUDIO_AEC
+    ESP_LOGI(TAG, "aec since the last look: at most %u ms behind the microphone, at most %u us per 10 ms",
+             (unsigned)(s_aec_behind_max * 10U), (unsigned)s_aec_us_max);
+    s_aec_behind_max = 0;
+    s_aec_us_max = 0;
+#endif
     aec_stage_log();
 }
 
 void audio_duck(uint32_t ms)
 {
     s_duck_until_us = esp_timer_get_time() + (int64_t)ms * 1000;
+    if (!ms) s_hush_until_us = 0;
+}
+
+void audio_hush(uint32_t ms)
+{
+    s_hush_until_us = esp_timer_get_time() + (int64_t)ms * 1000;
 }

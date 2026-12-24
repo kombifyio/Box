@@ -9,10 +9,14 @@ idf_component_register(
          "${kbx_shared}/kbx_core/cloud_auth.c"
          "${kbx_shared}/kbx_core/display_design.c"
          "${kbx_shared}/kbx_core/first_setup.c"
+         "${kbx_shared}/kbx_core/i18n_table.c"
          "${kbx_shared}/kbx_core/secure_zero.c"
+         "${kbx_shared}/kbx_core/wifi_handover.c"
          "${kbx_shared}/kbx_net/net_wifi.c"
          "${kbx_shared}/kbx_voice/session_url.c"
          "${kbx_shared}/kbx_wake/wakeword_mww.cc"
+         "${kbx_shared}/kbx_ui/display_profile.c"
+         "${kbx_shared}/kbx_ui/ui_list.c"
          "${kbx_shared}/kbx_ui/assets/kombify_rosette_104.c"
          "${kbx_shared}/kbx_ui/assets/kombify_rosette_186.c"
          "${kbx_shared}/kbx_ui/assets/kbx_orb_glow.c"
@@ -21,7 +25,7 @@ idf_component_register(
          "${kbx_shared}/kbx_ui/assets/fonts/kbx_lat_28.c"
     INCLUDE_DIRS "." "${kbx_shared}/kbx_core" "${kbx_shared}/kbx_core/include" "${kbx_shared}/kbx_net/include"
                  "${kbx_shared}/kbx_voice" "${kbx_shared}/kbx_voice/include" "${kbx_shared}/kbx_wake"
-                 "${kbx_shared}/kbx_ui"
+                 "${kbx_shared}/kbx_ui" "${kbx_shared}/kbx_ui/include"
     REQUIRES esp_driver_gpio fatfs vfs esp_driver_i2c esp_driver_i2s esp_driver_usb_serial_jtag esp_ringbuf esp_timer
              esp_wifi esp_netif esp_event nvs_flash app_update esp_app_format esp_http_client esp-tls mbedtls
              esp_websocket_client tcp_transport espressif__cjson esp_lvgl_port lvgl esp32_c6_touch_amoled_1_8

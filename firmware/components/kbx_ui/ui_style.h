@@ -3,8 +3,9 @@
  *
  * Every object starts from lv_obj_remove_style_all(): no default-theme
  * padding, borders, press shadows, scrollbars or focus outlines leak in.
- * Shapes and sizes follow the mockup tokens (8 px grid, pill 34 px / radius
- * 17, button 40 px / radius 14, tile radius 16, hairline borders).
+ * Shapes follow the mockup tokens (round pill, button radius about a third of
+ * its height, hairline borders); heights and gaps come from the display
+ * profile's size class.
  * LVGL context only.
  */
 #pragma once
@@ -44,6 +45,10 @@ lv_obj_t *kbx_box(lv_obj_t *parent);
  * Opaque so LVGL skips the scene underneath (cover check). Hidden. */
 lv_obj_t *kbx_sheet(lv_obj_t *parent);
 
+/* Rows under each other, centred on the parent, `gap` apart; hidden rows take
+ * no room. This is how a sheet places its content on every panel. */
+lv_obj_t *kbx_column(lv_obj_t *parent, int width);
+
 /* Label in the i18n font of `size`, centred text, given colour. */
 lv_obj_t *kbx_label(lv_obj_t *parent, i18n_font_size_t size, uint32_t color);
 
@@ -52,7 +57,8 @@ lv_obj_t *kbx_text_block(lv_obj_t *parent, i18n_font_size_t size, uint32_t color
 
 void kbx_pill_create(kbx_pill_t *p, lv_obj_t *parent);
 void kbx_pill_set_kind(kbx_pill_t *p, kbx_pill_kind_t kind);
-/* dot: 0 = none, else 0xRRGGBB. icon: NULL = none. */
+/* dot: 0 = none, else 0xRRGGBB. icon: NULL = none. The text keeps clear of
+ * both and of the spinner, so say first whether that runs. */
 void kbx_pill_set(kbx_pill_t *p, uint32_t dot, const char *icon, const char *text);
 void kbx_pill_set_spinning(kbx_pill_t *p, bool on);
 

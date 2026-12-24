@@ -19,19 +19,20 @@ extern const char *const kbx_i18n_ES[I18N__COUNT];
 extern const char *const kbx_i18n_ZH_HANS[I18N__COUNT];
 extern const char *const kbx_i18n_AR[I18N__COUNT];
 
-extern const lv_font_t kbx_lat_14, kbx_lat_16, kbx_lat_18, kbx_lat_20;
+extern const lv_font_t kbx_lat_14, kbx_lat_16, kbx_lat_18, kbx_lat_20, kbx_lat_28;
 extern const lv_font_t kbx_zh_14, kbx_zh_16, kbx_zh_18, kbx_zh_20;
 extern const lv_font_t kbx_ar_14, kbx_ar_16, kbx_ar_18, kbx_ar_20;
 
 /* [locale family][ramp step]. Latin (en/de/es) uses the kbx_lat subset,
  * which falls back to LVGL's built-in Montserrat for ASCII and symbols and
  * adds accents plus the ellipsis that the built-in font lacks. */
-static const lv_font_t *const FONT_LAT[] = { &kbx_lat_14, &kbx_lat_16, &kbx_lat_18, &kbx_lat_20 };
-static const lv_font_t *const FONT_ZH[] = { &kbx_zh_14, &kbx_zh_16, &kbx_zh_18, &kbx_zh_20 };
-static const lv_font_t *const FONT_AR[] = { &kbx_ar_14, &kbx_ar_16, &kbx_ar_18, &kbx_ar_20 };
+static const lv_font_t *const FONT_LAT[] = { &kbx_lat_14, &kbx_lat_16, &kbx_lat_18, &kbx_lat_20, &kbx_lat_28 };
+static const lv_font_t *const FONT_ZH[] = { &kbx_zh_14, &kbx_zh_16, &kbx_zh_18, &kbx_zh_20, &kbx_zh_20 };
+static const lv_font_t *const FONT_AR[] = { &kbx_ar_14, &kbx_ar_16, &kbx_ar_18, &kbx_ar_20, &kbx_ar_20 };
 
 static volatile i18n_locale_t s_requested = I18N_LOCALE_EN;
 static volatile uint32_t s_epoch;
+static int s_text_step;
 
 static i18n_locale_t effective(i18n_locale_t l)
 {
@@ -136,13 +137,13 @@ i18n_locale_t i18n_locale(void) { return effective(s_requested); }
 i18n_locale_t i18n_requested_locale(void) { return s_requested; }
 uint32_t i18n_epoch(void) { return s_epoch; }
 
-const char *i18n_str(i18n_id_t id)
+static const char *str_in(i18n_locale_t locale, i18n_id_t id)
 {
     if ((unsigned)id >= I18N__COUNT) {
         return "";
     }
     const char *s = NULL;
-    switch (effective(s_requested)) {
+    switch (locale) {
     case I18N_LOCALE_DE: s = kbx_i18n_DE[id]; break;
     case I18N_LOCALE_ES: s = kbx_i18n_ES[id]; break;
     case I18N_LOCALE_ZH_HANS: s = kbx_i18n_ZH_HANS[id]; break;
@@ -152,11 +153,20 @@ const char *i18n_str(i18n_id_t id)
     return s ? s : kbx_i18n_EN[id];
 }
 
-const lv_font_t *i18n_font(i18n_font_size_t size)
+const char *i18n_str(i18n_id_t id) { return str_in(effective(s_requested), id); }
+const char *i18n_language_name(i18n_locale_t locale) { return str_in(effective(locale), I18N_LANGUAGE_NAME); }
+
+void i18n_set_text_step(int step) { s_text_step = step; }
+
+const lv_font_t *i18n_font(i18n_font_size_t size) { return i18n_locale_font(s_requested, size); }
+
+const lv_font_t *i18n_locale_font(i18n_locale_t locale, i18n_font_size_t size)
 {
-    unsigned i = (unsigned)size;
-    if (i > (unsigned)I18N_FONT_20) i = (unsigned)I18N_FONT_16;
-    switch (effective(s_requested)) {
+    int i = (int)size + s_text_step;
+    const int top = (int)(sizeof(FONT_LAT) / sizeof(FONT_LAT[0])) - 1;
+    if (i < 0) i = 0;
+    if (i > top) i = top;
+    switch (effective(locale)) {
     case I18N_LOCALE_ZH_HANS: return FONT_ZH[i];
     case I18N_LOCALE_AR: return FONT_AR[i];
     default: return FONT_LAT[i];

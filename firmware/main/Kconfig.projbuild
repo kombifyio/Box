@@ -22,7 +22,8 @@ config KBX_BOARD_WAVESHARE_RLCD42
     bool "Waveshare ESP32-S3-RLCD-4.2 (reflective 400x300, buttons)"
     select KBX_INPUT_BUTTONS
     select KBX_DISPLAY_ST7305_RLCD
-    select KBX_DISPLAY_SHAPE_WIDE
+    select KBX_DISPLAY_SHAPE_RECT
+    select KBX_MARK_124
     select KBX_DISPLAY_MONO
     select KBX_AUDIO_CAPTURE_TDM4
     select KBX_AUDIO_AEC
@@ -56,10 +57,20 @@ config KBX_DISPLAY_ST77916_QSPI
 config KBX_DISPLAY_ST7305_RLCD
     bool
 
+# What the panel is; the layout is computed from it and from the size the
+# display driver reports (components/kbx_ui/display_profile.c).
 config KBX_DISPLAY_SHAPE_ROUND
     bool
 
-config KBX_DISPLAY_SHAPE_WIDE
+config KBX_DISPLAY_SHAPE_RECT
+    bool
+
+# Extra sizes of the kombify mark (104 px is always linked). A board whose orb
+# shows it larger selects the closest one, so the mark is not scaled up.
+config KBX_MARK_124
+    bool
+
+config KBX_MARK_186
     bool
 
 # The reflective driver maps dark UI colours to paper (inverted luminance).
@@ -83,11 +94,9 @@ config KBX_AUDIO_AEC
 config KBX_AEC_DEFAULT_ON
     bool
 
-# Voice barge-in where the board has no echo canceller (barge_in.c,
-# docs/voice-barge-in.md): the reply is ducked first and only a person who
-# keeps speaking over the ducked reply interrupts it, so the box's own echo
-# cannot trip it. Selected for every board; the detector stays idle where the
-# echo canceller is active (there the wake word barges in instead).
+# Voice barge-in (barge_in.c, docs/voice-barge-in.md): the reply is ducked
+# first and only a person who keeps speaking over the ducked reply interrupts
+# it, so the box's own echo cannot trip it. Selected for every board.
 config KBX_VOICE_BARGE_IN
     bool
 

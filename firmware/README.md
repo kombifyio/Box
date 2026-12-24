@@ -36,9 +36,9 @@ the OTA identity. The profiles and their capabilities are declared in
 The button map lives in `components/kbx_ui/buttons.c`. A lone BOOT tap steps
 the volume once no second press followed within 350 ms; while the volume pill
 shows, further taps step at once and never count as a double-tap. A wake
-phrase chosen on the device is saved and synced to the account like the Quick
-Settings choice of the touch board, so the Studio voice settings show it too.
-Without touch there are no Quick Settings, so the idle screen names the active
+phrase chosen on the device is saved and synced to the account like the choice
+in the settings of a touch board, so the Studio voice settings show it too.
+Without touch there is no settings sheet, so the idle screen names the active
 wake phrase in one line (`Wake word "Hey Kubi"`, no line while it is off): below
 the room display in the classic design, under the mark in the watch design.
 After a double-tap the pill names the new phrase for 2 s.
@@ -98,14 +98,15 @@ always answered.
   the conversation. The background warm-up backoff and the follow-up stage
   budget (`assist.max_followups`) bound only what the box does by itself, never a
   stage in which the person spoke.
-- **Voice barge-in without an echo canceller.** The round 1.85C has no speaker
-  loopback, so the reply is ducked first and only a person who keeps talking over
-  the ducked reply interrupts it, with `1.2 s` of the spoken pre-roll carried
-  into the new turn. Thresholds, calibration (`KBX barge?`,
-  `KBX barge coupling <dB>`) and the physical acceptance:
-  [docs/voice-barge-in.md](../docs/voice-barge-in.md). The RLCD 4.2 keeps its
-  echo canceller (wake word barge-in and spoken "Stop") and only uses this
-  detector when the canceller is off (`KBX aec off`).
+- **Voice barge-in.** While a reply plays, no microphone sound goes to the server; the
+  box listens for a voice itself. It takes the samples it played out of the microphone,
+  silences the reply for a moment when a voice is left over, and only a person
+  who keeps talking interrupts it, with `1.2 s` of the spoken pre-roll carried into the new
+  turn. How it decides, the bench check (`KBX barge?`, `KBX barge trace <s>`) and
+  the physical acceptance:
+  [docs/voice-barge-in.md](../docs/voice-barge-in.md). The RLCD 4.2 also has an echo
+  canceller, through which it hears the wake word and "Stop" during a reply. When it
+  plays too loud for the filter, only those two (or a tap) interrupt it.
 
 ## Voice-state feedback and reply overlay
 
@@ -134,20 +135,56 @@ Two designs live in every image and the account picks one per device
 Display; `KBX design classic|watch` on the console):
 
 - **classic**, the default of the round 1.85C and the RLCD 4.2: the layouts
-  above (round: a 180 px orb with caption and pill; RLCD: room display with a
-  small mark while idle, solid orb in a turn).
+  above (round: the orb's ring is the edge of the face; rectangular without a
+  room display: the rims of the watch design; RLCD: room display with a small
+  mark while idle, solid orb in a turn).
 - **watch**, the default of the C6 AMOLED: the Pixel Watch layout. The orb is
-  the face (288 px on the round board, 216 px on the RLCD, the mark 0.58 of
-  it) and the secondary information sits in a wider rim: time, Wi-Fi and
-  battery (where a gauge exists) on the top chord of the round board, a state
-  pill on the bottom chord; on the RLCD two solid ink rims with date, time and
-  status symbols on top and the room climate (or the state pill) below.
+  the face. On a round panel the time stands larger above the mark; on a
+  rectangular one the secondary information sits in two rims: date, time,
+  Wi-Fi and battery (where a gauge exists) on top, the state pill or the room
+  climate below. On the RLCD the rims are solid ink.
 
 The screen is built once at start (`kbx_design_init`, `display_design.c`); a
 change is stored in NVS and the box restarts into it as soon as it has been out
-of a conversation for 4 s, so no reflash is needed. The profiles are in
-`display_profile.c`, the per-design branches in `ui_scene.c` (`s_watch`),
-`ui_home.c` (classic RLCD) and `ui_home_watch.c` (RLCD rims).
+of a conversation, with the settings closed, for 4 s, so no reflash is needed.
+
+## Layout for any panel
+
+No screen holds the pixel positions of a board. The image says what its panel is
+(`components/kbx_ui/panel.c`: round or not, 1-bit, touch, room display), the
+display driver reports the size, and `display_profile.c` computes the layout from
+both once at start: on a round panel every row is as wide as the face at its
+height, on a rectangular one the orb takes the space between two rims. Controls
+and text follow the size class of the short edge, so a small panel shows less
+instead of everything smaller. The C6 firmware uses the same file.
+
+A new panel therefore needs a display driver and its Kconfig capabilities
+(`KBX_DISPLAY_SHAPE_ROUND` or `_RECT`, `KBX_DISPLAY_MONO`, `KBX_MARK_*` for a
+larger mark) and no layout work. Add its size to `PANELS` in
+`tests/ui_preview/build.sh`: the host preview renders every screen on every panel
+in every language and fails when a text or control is cut off, covered or outside
+the panel. The supported short edge starts at 240 px; there long labels end in
+dots.
+
+The C6 draws its own scene with that layout (`firmware-c6-amoled/main/c6_ui.c`);
+the preview builds it as a second program and drives it the same way.
+`node firmware/tests/ui_preview/serve.mjs` shows the screens of the three boards
+side by side in a browser and needs nothing installed but git, bash and a C
+compiler or mise (the workspace's local loop `speechkit-box-screens`).
+
+## Settings on the device
+
+Boards with touch open the settings with a pull from the top edge. It is one flat
+list (`ui_settings.c`, rows drawn by `ui_list.c`, which the C6 shares): volume,
+brightness, microphone, child lock, wake word, sensitivity, voice, keep listening,
+follow-ups, sounds, language, design, Wi-Fi, account and updates. A setting with
+several values opens a page with its choices. The sheet closes with a tap on its
+head, a swipe back, a stroke up from the bottom edge, when a voice turn starts and
+after 60 s without a touch. The rows exist only while the sheet is open.
+
+Brightness stays on the device (NVS `kbx_ui/bright_v1`); the driver offers it with
+`ui_backlight_init()`. Everything else syncs with the account. Setters that write
+to flash run in a short task of their own, never in an LVGL event.
 
 ## Feed popups
 

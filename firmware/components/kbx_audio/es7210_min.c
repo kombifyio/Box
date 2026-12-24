@@ -6,6 +6,11 @@
 
 static const char *TAG = "kbx_es7210";
 static bool s_tdm;
+
+/* Preamplifier registers: bit 4 selects the microphone, then 3 dB per step. */
+#define PGA_12_DB   0x14
+#define PGA_30_DB   0x1A
+#define PGA_37_5_DB 0x1E
 static i2c_master_dev_handle_t s_dev;
 
 void es7210_min_use_tdm(bool tdm)
@@ -96,8 +101,8 @@ esp_err_t es7210_min_init(i2c_master_bus_handle_t bus, uint32_t sample_rate_hz, 
     /* TDM (RLCD 4.2): 30 dB instead of 37.5 dB keeps the microphones linear
      * at full speaker volume, so echo cancellation can remove the reply;
      * the 7.5 dB return after the AEC (KBX_AEC_POST_GAIN_Q8). */
-    ES7210_W(0x43, s_tdm ? 0x1A : 0x1E);
-    ES7210_W(0x44, s_tdm ? 0x1A : 0x1E);
+    ES7210_W(0x43, s_tdm ? PGA_30_DB : PGA_37_5_DB);
+    ES7210_W(0x44, s_tdm ? PGA_30_DB : PGA_37_5_DB);
     /* TDM (RLCD 4.2): MIC3 is the speaker loopback, not a microphone. 12 dB
      * puts the test tone at about -17 dBFS (37.5 dB clipped it) over a
      * -86 dBFS floor: a clean AEC reference. */
@@ -134,6 +139,21 @@ esp_err_t es7210_min_init(i2c_master_bus_handle_t bus, uint32_t sample_rate_hz, 
     }
     ESP_LOGI(TAG, "ES7210 up at 0x%02x: 48 kHz, 16-bit %s", addr, s_tdm ? "TDM 4 slots" : "I2S stereo");
     return ESP_OK;
+}
+
+esp_err_t es7210_min_near_speaker(bool near, uint32_t *lift_q8)
+{
+    if (!s_dev) return ESP_ERR_INVALID_STATE;
+    const uint8_t normal = s_tdm ? PGA_30_DB : PGA_37_5_DB;
+    const uint8_t gain = near ? PGA_12_DB : normal, before = near ? normal : PGA_12_DB;
+    esp_err_t err = es7210_write(s_dev, 0x43, gain);
+    if (err == ESP_OK) err = es7210_write(s_dev, 0x44, gain);
+    if (err == ESP_OK) {
+        *lift_q8 = !near ? 256U : s_tdm ? 2033U /* 18 dB */ : 4822U /* 25.5 dB */;
+    } else {
+        (void)es7210_write(s_dev, 0x43, before); /* both microphones or none */
+    }
+    return err;
 }
 
 esp_err_t es7210_min_reg(uint8_t reg, int value, uint8_t *out)

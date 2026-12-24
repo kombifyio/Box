@@ -67,12 +67,17 @@ static const aura_palette_t PALETTE[] = {
 #define SCRIM_PCT KBX_REPLY_SCRIM_PCT
 #endif
 
-/* The rosette is baked at the exact size each profile shows it
- * (gen_rosette.mjs): 104 px on the RLCD classic orb and on the round face
- * (profile mark_d), 124 px on the 216 px orb of the RLCD watch layout. The
- * closest one is used, so no board scales the mark. */
+/* The baked sizes of the mark (gen_rosette.mjs) this image holds; a board
+ * selects the ones its orb needs (Kconfig KBX_MARK_*). The closest one to the
+ * profile's mark_d is used and scaled only by the rest. */
 static const lv_image_dsc_t *const ROSETTES[] = {
-    &kombify_rosette_104, &kombify_rosette_124,
+    &kombify_rosette_104,
+#if !defined(ESP_PLATFORM) || CONFIG_KBX_MARK_124
+    &kombify_rosette_124,
+#endif
+#if !defined(ESP_PLATFORM) || CONFIG_KBX_MARK_186
+    &kombify_rosette_186,
+#endif
 };
 
 /* Layer boxes as fractions of the orb diameter (mockup insets). */
@@ -545,8 +550,7 @@ esp_err_t aura_orb_create(lv_obj_t *parent, const kbx_display_profile_t *prof)
     s_core_glow = layer_image(&s_core_glow_l, true);
     s_rim = circle(s_core_l.dsc.header.w);
 
-    /* Rosette: pre-baked at the profile's exact size (gen_rosette.mjs); any
-     * other size falls back to the nearest asset with AA scaling. */
+    /* Rosette: the nearest baked size, with AA scaling for the rest. */
     int want = prof->mark_d ? (int)prof->mark_d : (int)(d * MARK_SCALE + 0.5f);
     for (size_t i = 0; i < sizeof(ROSETTES) / sizeof(ROSETTES[0]); i++) {
         if (abs((int)ROSETTES[i]->header.w - want) < abs((int)s_rosette->header.w - want)) s_rosette = ROSETTES[i];

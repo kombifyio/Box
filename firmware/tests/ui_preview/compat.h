@@ -30,4 +30,9 @@ static inline char *kbx_strcasestr(const char *h, const char *n)
 #define setenv(k, v, o) _putenv_s((k), (v))
 #define tzset _tzset
 #define localtime_r(t, tm) (localtime_s((tm), (t)) ? NULL : (tm))
+#define gmtime_r(t, tm) (gmtime_s((tm), (t)) ? NULL : (tm))
 #endif
+
+/* A fixed clock (preview.c). */
+time_t kbx_preview_time(time_t *t);
+#define time(t) kbx_preview_time(t)

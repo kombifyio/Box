@@ -32,6 +32,7 @@
 #include "voice_control.h"
 #include "voice_error.h"
 #include "voice_protocol.h"
+#include "wifi_handover.h"
 
 static const char *TAG = "c6_voice";
 
@@ -67,6 +68,16 @@ static const char *TAG = "c6_voice";
 #define HELD_RETRY_MIN_US ((int64_t)1000 * 1000)
 #define HELD_RETRY_MAX_US ((int64_t)8000 * 1000)
 #define HELD_TURN_MAX_US  ((int64_t)120 * 1000000)
+/* Uplink (S3: net_ws.c drain_uplink). How much speech waits in the FIFO is
+ * never a fault: a session start holds it on purpose, and sending it at once
+ * fills the TCP send buffer first. Only a socket that takes nothing at all for
+ * this long ends the turn. */
+#define UPLINK_STALL_MAX_US ((int64_t)3 * 1000000)
+/* More than this queued (0.5 s) is held speech on its way, not the live
+ * microphone. */
+#define UPLINK_LIVE_FRAMES 25U
+/* Backstop only: a frame goes out when the socket reports room for it. */
+#define UPLINK_SEND_TIMEOUT_MS 2500
 
 static volatile c6_voice_state_t s_state;
 static TaskHandle_t s_task;
@@ -174,7 +185,7 @@ static char s_sid[64];
 static char s_subproto[256];
 static char s_ws_url[192];
 static char s_http_url[192];
-static char s_resp[6144];   /* headers + body; the edge check-in answers with the device and its settings */
+static char s_resp[7424];   /* headers + body; the edge check-in answers with the device, its settings and a sealed Wi-Fi */
 static int16_t s_frame[FRAME_SAMPLES];
 static int16_t s_play[PLAY_CHUNK / 2 + 1];
 
@@ -316,6 +327,7 @@ static int dechunk(char *body, size_t len)
 
 static char s_etag[24];
 static int s_poll_after;   /* x-kombify-poll-after of the last response, 0 when absent */
+static bool s_check_in;    /* the last response asks for a check-in now */
 
 /* extra: complete header lines (each ending in CRLF) or NULL. The response
  * ETag of the last call is kept in s_etag. */
@@ -325,6 +337,7 @@ static esp_err_t http_call(const char *method, const char *url, const char *extr
     s_resp[0] = 0;
     s_etag[0] = 0;
     s_poll_after = 0;
+    s_check_in = false;
     if (tls_transport() != ESP_OK) return ESP_ERR_NO_MEM;
     const char *host_start = url + strlen("https://");
     const char *path = strchr(host_start, '/');
@@ -384,6 +397,7 @@ static esp_err_t http_call(const char *method, const char *url, const char *extr
     if (sscanf(s_resp, "HTTP/1.%*c %d", status) != 1) return ESP_FAIL;
     const char *poll = header_value(s_resp, "x-kombify-poll-after");
     if (poll) s_poll_after = atoi(poll);
+    s_check_in = header_value(s_resp, WIFI_HANDOVER_CHECK_IN_HEADER) != NULL;
     const char *etag = header_value(s_resp, "ETag");
     if (etag) {
         size_t e = strcspn(etag, "\r\n");
@@ -1255,32 +1269,60 @@ static bool run_stage(unsigned stage, bool replay_only)
     int64_t no_speech_us = !stage ? NO_SPEECH_US : s_conversation ? CONVERSATION_NO_SPEECH_US : FOLLOWUP_NO_SPEECH_US;
     uint32_t frames = 0;
     bool silent = false;
+    int64_t quiet_start = listen_start; /* the server has heard everything since */
+    int64_t blocked_since = 0;          /* the socket takes nothing since (0 = it does) */
+    /* No new speech: the rewound frames of a retry, or the rest of an
+     * utterance that a tap or the time limit ended. All of it still goes out. */
+    bool finishing = replay_only;
     for (;;) {
         if (s_wake_rejected) break;
-        if (!replay_only && !listening_shown && s_wake_verified) {
+        if (!finishing && !listening_shown && s_wake_verified) {
             set_state(C6_VOICE_LISTENING);
             listening_shown = true;
         }
         if (s_input_final || s_downlink || s_failed || s_held_retry || s_ws_closed || s_switch_pending) break;
-        if (replay_only) {
+        const size_t queued = fifo_queued_frames();
+        int64_t now = esp_timer_get_time();
+        if (finishing) {
             if (cancelled()) break;
-            if (!fifo_pop(s_adpcm, 0)) break; /* all rewound frames sent */
+            if (!queued) break; /* everything is sent */
         } else {
-            if (take_tap()) {
-                ESP_LOGI(TAG, "tap ends the utterance");
-                break;
+            const bool tapped = take_tap();
+            if (tapped || now - listen_start > LISTEN_MAX_US) {
+                if (tapped) ESP_LOGI(TAG, "tap ends the utterance");
+                capture_stop();
+                c6_audio_mic_close();
+                set_state(C6_VOICE_THINKING);
+                finishing = true;
+                continue;
             }
-            int64_t now = esp_timer_get_time();
-            if (now - listen_start > LISTEN_MAX_US) break;
-            if (!s_input_heard && now - listen_start > no_speech_us) {
+            /* Silence counts only once the server has the held speech. */
+            if (queued > UPLINK_LIVE_FRAMES) quiet_start = now;
+            if (!s_input_heard && now - quiet_start > no_speech_us) {
                 silent = true;
                 break;
             }
-            if (!fifo_pop(s_adpcm, pdMS_TO_TICKS(100))) continue;
         }
+        /* Only write what the socket takes now; until then the speech waits in
+         * the FIFO and the voice task stays free for taps and the display. */
+        if (queued && esp_transport_poll_write(s_wss, 20) <= 0) {
+            if (!blocked_since) {
+                blocked_since = now;
+            } else if (now - blocked_since > UPLINK_STALL_MAX_US) {
+                ESP_LOGW(TAG, "uplink stalled: the socket took nothing for %d ms (%u ms of audio queued)",
+                         (int)((now - blocked_since) / 1000), (unsigned)(queued * 20U));
+                if (!s_held_retry) fail(KBX_VOICE_ERR_SERVICE, 0, "uplink_stalled");
+                break;
+            }
+            vTaskDelay(1); /* an error answers at once */
+            continue;
+        }
+        blocked_since = 0;
+        if (!fifo_pop(s_adpcm, finishing ? 0 : pdMS_TO_TICKS(100))) continue;
         fifo_decode(s_adpcm, s_frame);
         if (s_wake_turn && !stage && !replay_only) c6_sd_wake_frame(s_frame, FRAME_SAMPLES);
-        if (esp_websocket_client_send_bin(s_ws, (const char *)s_frame, (int)sizeof(s_frame), pdMS_TO_TICKS(500)) < 0) {
+        if (esp_websocket_client_send_bin(s_ws, (const char *)s_frame, (int)sizeof(s_frame),
+                                          pdMS_TO_TICKS(UPLINK_SEND_TIMEOUT_MS)) != (int)sizeof(s_frame)) {
             if (!s_held_retry) fail(KBX_VOICE_ERR_SERVICE, 0, "uplink");
             break;
         }
@@ -1937,13 +1979,14 @@ unsigned c6_voice_stage(void)
 }
 
 int c6_voice_gateway_call(const char *method, const char *url, const char *extra, const char *body,
-                          const char **resp, const char **etag, int *poll_after)
+                          const char **resp, const char **etag, int *poll_after, bool *check_in)
 {
     int status = 0;
     esp_err_t err = http_call(method, url, extra, body, &status);
     *resp = s_resp;
     *etag = s_etag;
     *poll_after = s_poll_after;
+    *check_in = s_check_in;
     return err == ESP_OK ? status : 0;
 }
 

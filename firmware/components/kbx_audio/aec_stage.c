@@ -18,12 +18,6 @@
 #include "aec_stage.h"
 #include "board.h"
 
-/* Board make-up gain after the AEC (RLCD 4.2: its microphones run 7.5 dB
- * lower to stay linear under playback). */
-#ifndef KBX_AEC_POST_GAIN_Q8
-#define KBX_AEC_POST_GAIN_Q8 256
-#endif
-
 static const char *TAG = "kbx_aec";
 
 #define AEC_FRAME   PCM_DSP_OUTPUT_SAMPLES_20MS
@@ -121,6 +115,11 @@ void aec_stage_reset(aec_stage_t *s, pcm_dsp_channel_t mic)
     /* Prefill one chunk of silence: constant latency, never an underrun. */
     memset(s->out, 0, (size_t)s->chunk * sizeof(int16_t));
     s->out_samples = (size_t)s->chunk;
+}
+
+size_t aec_stage_latency(const aec_stage_t *s)
+{
+    return (size_t)s->chunk;
 }
 
 bool aec_stage_usable(pcm_dsp_channel_t mic)

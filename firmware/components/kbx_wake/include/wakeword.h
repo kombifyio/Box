@@ -82,7 +82,7 @@ esp_err_t wakeword_set_threshold(float threshold);
 void wakeword_get_status(wakeword_status_t *status);
 void wakeword_reset_counters(void);
 void wakeword_log_status(void);
-/* Phrase selection (Quick Settings, KBX wake phrase <id>), persisted. A
+/* Phrase selection (settings, KBX wake phrase <id>), persisted. A
  * switch applies without a reboot: the running engine is rebuilt with the
  * new model through the normal start gates. */
 int wakeword_phrase_count(void);

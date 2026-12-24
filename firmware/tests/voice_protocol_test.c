@@ -5,6 +5,7 @@
 #include "voice_control.h"
 #include "voice_error.h"
 #include "barge_in.h"
+#include "echo_filter.h"
 
 static kbx_voice_text_t message;
 
@@ -275,190 +276,187 @@ static void barge_rearm(kbx_barge_t *s, int64_t *now)
     kbx_barge_arm(s, *now - KBX_BARGE_SETTLE_US);
 }
 
-/* Voice barge-in without an echo canceller (round S3): the reply is ducked
- * first and only a person who keeps talking over the ducked reply interrupts
- * it, so the box's own echo can never cut its own answer (barge_in.h). */
+/* Plays frames 20 ms apart until the detector acts; returns what it did and in
+ * *took the time. Duck and silence reach rest and played after lag_us: the I2S
+ * buffers play out first. */
+static unsigned barge_silences;
+static kbx_barge_action_t barge_play(kbx_barge_t *s, int64_t *now, unsigned frames,
+    float echo_gap, float played, float voice, int64_t *took)
+{
+    const int64_t lag_us = 60000, from = *now;
+    for (unsigned i = 0; i < frames; ++i, *now += 20000) {
+        const int64_t since = *now - s->ducked_us;
+        const float level = s->ducked && since >= lag_us ? played - 12.0f : played;
+        /* The reply rises and falls like speech: 0, -4, -8, -12 dB in turn. */
+        const float now_played = s->hushed && *now - s->hushed_us >= lag_us ? KBX_BARGE_SILENCE_DBFS : level - 4.0f * (float)(i % 4U);
+        const float echo = now_played + echo_gap + (float)(i % 3U) - 1.0f;
+        const kbx_barge_action_t action = kbx_barge_step(s, voice > echo ? voice : echo,
+            now_played, false, *now);
+        if (action == KBX_BARGE_HUSH) {
+            ++barge_silences;
+        } else if (action != KBX_BARGE_NONE) {
+            if (took) *took = *now - from;
+            *now += 20000;
+            return action;
+        }
+    }
+    return KBX_BARGE_NONE;
+}
+
+/* Voice barge-in without an echo canceller (round S3): the reply is taken out of
+ * the microphone, silenced for a moment when something is left over (ducked first
+ * while the filter has not proven itself), and only a person who keeps talking
+ * into that silence interrupts it, so the box's own echo can never cut its own
+ * answer (echo_filter.h, barge_in.h). */
 static void barge_in_decision(void)
 {
-    /* The playback reference is the peak the codec played (the VU is
-     * peak/32768 * 100): full scale is 0 dBFS, half of it -6 dB. */
-    assert(kbx_barge_playback_dbfs(0) == KBX_BARGE_SILENCE_DBFS);
-    assert(kbx_barge_playback_dbfs(100) == 0.0f);
-    assert(kbx_barge_playback_dbfs(50) > -6.1f && kbx_barge_playback_dbfs(50) < -5.9f);
-    assert(kbx_barge_playback_dbfs(4000) == 0.0f);   /* clipped, never over full scale */
-
     int16_t frame[320];
     memset(frame, 0, sizeof(frame));
-    assert(kbx_barge_dbfs(frame, 320) == KBX_BARGE_SILENCE_DBFS);
-    assert(kbx_barge_dbfs(NULL, 320) == KBX_BARGE_SILENCE_DBFS);
-    frame[7] = -32768;
-    assert(kbx_barge_dbfs(frame, 320) == 0.0f);
+    assert(kbx_barge_rms_dbfs(frame, 320) == KBX_BARGE_SILENCE_DBFS);
+    assert(kbx_barge_rms_dbfs(NULL, 320) == KBX_BARGE_SILENCE_DBFS);
+    for (unsigned i = 0; i < 320U; ++i) frame[i] = 16384;
+    assert(kbx_barge_rms_dbfs(frame, 320) > -6.1f && kbx_barge_rms_dbfs(frame, 320) < -5.9f);
 
     kbx_barge_t s = {0};
-    int64_t now = 0;
+    int64_t now = 0, took = 0;
     unsigned i;
-    const float coupling = KBX_BARGE_COUPLING_DB;
-    const float played = -3.0f;
-    const float echo = played - coupling;   /* what the reply returns at the microphone */
+    const float played = -20.0f, rest_gap = -2.0f;   /* the filter leaves 2 dB less than played */
 
     /* A detector that was never armed decides nothing. */
     kbx_barge_reset(&s);
-    assert(kbx_barge_step(&s, coupling, echo + 30.0f, played, now) == KBX_BARGE_NONE);
+    assert(kbx_barge_step(&s, 0.0f, played, false, now) == KBX_BARGE_NONE);
 
-    /* Settle window: the first echo reaches the microphone before the reference
-     * has caught up, so nothing decided there ducks or interrupts. */
+    /* Nothing is decided right after a reply starts. */
     kbx_barge_arm(&s, 0);
     for (; now < KBX_BARGE_SETTLE_US; now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 30.0f, played, now) == KBX_BARGE_NONE);
+        assert(kbx_barge_step(&s, 20.0f, played, false, now) == KBX_BARGE_NONE);
     }
-    assert(s.run == 0);
+    assert(s.evidence <= 0.0f);
 
-    /* Self-echo alone, a whole reply long: nothing happens. */
+    /* The very first reply: the filter knows nothing, so the whole echo is left
+     * (25 dB over what was played). Nobody speaks, nothing happens. */
     barge_rearm(&s, &now);
-    for (i = 0; i < 500; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo, played, now) == KBX_BARGE_NONE);
+    assert(barge_play(&s, &now, 200, 25.0f, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    /* The filter learns the path; the detector follows. A whole reply later
+     * still nothing happened, and it expects what the filter leaves. */
+    const float early_gap = 10.0f;
+    kbx_barge_t early = s;
+    for (i = 0; i <= 27U; ++i) {
+        assert(barge_play(&s, &now, 40, 25.0f - (float)i, played, -100.0f, NULL) == KBX_BARGE_NONE);
+        if (i == 15U) early = s;    /* the filter has not proven itself yet */
     }
-    /* A quiet room in a pause of the reply is not a voice either. */
-    barge_rearm(&s, &now);
-    for (i = 0; i < 500; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, KBX_BARGE_FLOOR_DBFS - 6.0f,
-            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
-    }
+    assert(barge_play(&s, &now, 500, rest_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    assert(s.leak_db < rest_gap + 4.0f && s.leak_db > rest_gap - 4.0f);
+    assert(early.leak_db > KBX_BARGE_LEAK_PROVEN_DB && s.leak_db < KBX_BARGE_LEAK_PROVEN_DB);
+    assert(barge_silences == 0U);   /* nobody spoke: the reply was never silent */
+    const kbx_barge_t learned = s;
 
-    /* A speaker at full volume overdrives the microphone, ducked or not. */
+    /* Before the filter has proven itself, a person 12 dB over what it leaves ducks
+     * the reply and, still talking, interrupts it within 600 ms. */
+    s = early;
     barge_rearm(&s, &now);
-    for (i = 0; i < 200; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, 0.0f, played, now) == KBX_BARGE_NONE);
-    }
+    assert(barge_play(&s, &now, 100, early_gap, played, played + early_gap + 12.0f, &took) == KBX_BARGE_DUCK);
+    const int64_t ducked = took;
+    assert(barge_play(&s, &now, 100, early_gap, played, played + early_gap + 12.0f, &took) == KBX_BARGE_COMMIT);
+    assert(ducked + took <= 600000);
+    /* With a proven filter the reply is silent at once, never ducked, and the person
+     * interrupts it sooner. */
+    s = learned;
+    barge_rearm(&s, &now);
+    barge_silences = 0;
+    assert(barge_play(&s, &now, 100, rest_gap, played, played + rest_gap + 12.0f, &took) == KBX_BARGE_COMMIT);
+    assert(barge_silences == 1U && took <= 400000);
 
-    /* A person 20 dB over the echo ducks the reply after 8 frames ... */
+    /* A person who says one word and stops only dips the reply (with a proven filter:
+     * silences it for a moment), and that does not make the detector deaf: the next
+     * person still gets in. */
+    s = early;
     barge_rearm(&s, &now);
-    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
-    now += KBX_BARGE_DUCK_LAG_US;
-    /* ... and then stops: what is left falls the whole 12 dB with the ducked
-     * playback, so the confirmation explains it as echo and nothing interrupts. */
-    for (i = 0; i < 200; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo - KBX_BARGE_DUCK_DB,
-            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    }
-
-    /* A person who keeps talking over the ducked reply interrupts it: their
-     * voice did not fall with the playback. */
-    barge_rearm(&s, &now);
-    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
-    now += KBX_BARGE_DUCK_LAG_US;
-    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 20.0f,
-            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f,
-        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
-    now += 20000;
-
-    /* A coupling constant that overstates the loss is the dangerous case: the
-     * echo alone then stands over the expected echo and ducks the reply. The
-     * confirmation does not depend on the constant, so even as ducks expire
-     * (audio_duck returns playback to full volume) and re-arm, the box still
-     * never interrupts its own answer. */
-    const float biased = coupling + 10.0f;   /* expected echo 10 dB too low */
-    barge_rearm(&s, &now);
-    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, biased, echo, played, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, biased, echo, played, now) == KBX_BARGE_DUCK);
-    int64_t duck_end = now + KBX_BARGE_DUCK_US;
-    now += 20000;
-    for (i = 0; i < 400; ++i, now += 20000) {
-        const float drop = now < duck_end ? KBX_BARGE_DUCK_DB : 0.0f;
-        /* The microphone hears the duck later than the reference shows it. */
-        const bool heard = now < duck_end && now >= duck_end - KBX_BARGE_DUCK_US + KBX_BARGE_DUCK_LAG_US;
-        kbx_barge_action_t act = kbx_barge_step(&s, biased, echo - (heard ? KBX_BARGE_DUCK_DB : 0.0f),
-            played - drop, now);
-        assert(act != KBX_BARGE_COMMIT);
-        if (act == KBX_BARGE_DUCK) duck_end = now + KBX_BARGE_DUCK_US;
-    }
-    /* Under the same wrong constant a person who does not fall still gets in. */
-    barge_rearm(&s, &now);
-    for (i = 0; i < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        (void)kbx_barge_step(&s, biased, echo, played, now);
-    }
-    now += KBX_BARGE_SETTLE_US;   /* the duck's own frames are over by now */
-    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, biased, echo + 20.0f,
-            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, biased, echo + 20.0f,
-        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
-    now += 20000;
-
-    /* Consonant/plosive dips up to KBX_BARGE_MAX_DIPS frames mid-speech do not
-     * reset the run, while a longer silence resets it cleanly. */
-    barge_rearm(&s, &now);
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
-    now += 20000;
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
-    now += 20000;
-    for (i = 0; i < KBX_BARGE_MAX_DIPS; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo, played, now) == KBX_BARGE_NONE);
-    }
-    assert(s.run == 2);
-    for (i = 2; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played, now) == KBX_BARGE_DUCK);
-    now += KBX_BARGE_DUCK_LAG_US;
-    /* Two voice frames, a brief dip, then remaining commit frames still commit. */
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    now += 20000;
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    now += 20000;
-    assert(kbx_barge_step(&s, coupling, echo - KBX_BARGE_DUCK_DB, played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    now += 20000;
-    for (i = 2; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 20.0f,
-            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, coupling, echo + 20.0f,
-        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
-    now += 20000;
-
-    /* Duck expiry: after an earlier loud duck expires (KBX_BARGE_DUCK_US) and
-     * playback settles back, s.ducked resets so a later softer voice can duck
-     * and commit cleanly. */
-    barge_rearm(&s, &now);
-    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 25.0f, played, now) == KBX_BARGE_NONE);
-    }
-    assert(kbx_barge_step(&s, coupling, echo + 25.0f, played, now) == KBX_BARGE_DUCK);
-    now += KBX_BARGE_DUCK_US;
-    assert(kbx_barge_step(&s, coupling, echo, played, now) == KBX_BARGE_NONE);
+    assert(barge_play(&s, &now, 100, early_gap, played, played + early_gap + 12.0f, NULL) == KBX_BARGE_DUCK);
+    assert(barge_play(&s, &now, 200, early_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
     assert(!s.ducked);
-    now += KBX_BARGE_SETTLE_US;
-    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 12.0f, played, now) == KBX_BARGE_NONE);
+    assert(barge_play(&s, &now, 100, early_gap, played, played + early_gap + 16.0f, NULL) == KBX_BARGE_DUCK);
+    assert(barge_play(&s, &now, 100, early_gap, played, played + early_gap + 16.0f, NULL) == KBX_BARGE_COMMIT);
+    s = learned;
+    barge_rearm(&s, &now);
+    barge_silences = 0;
+    assert(barge_play(&s, &now, 10, rest_gap, played, played + rest_gap + 12.0f, NULL) == KBX_BARGE_NONE);
+    assert(barge_silences == 1U && s.hushed);
+    assert(barge_play(&s, &now, 15, rest_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    assert(!s.ducked && !s.hushed);
+    assert(barge_play(&s, &now, 200, rest_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    assert(barge_silences == 1U);
+    assert(barge_play(&s, &now, 100, rest_gap, played, played + rest_gap + 16.0f, NULL) == KBX_BARGE_COMMIT);
+
+    /* A voice that is heard in that silence was not the reply, even if it stops too
+     * soon to interrupt: the detector expects no more of the reply afterwards. */
+    s = learned;
+    barge_rearm(&s, &now);
+    assert(barge_play(&s, &now, 14, rest_gap, played, played + rest_gap + 12.0f, NULL) == KBX_BARGE_NONE);
+    assert(s.hushed);
+    assert(barge_play(&s, &now, 15, rest_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    assert(!s.hushed && s.leak_db < learned.leak_db + 1.0f);
+
+    /* The dangerous case: the path changed (the box was moved, a hand lies on
+     * it) and the filter leaves 15 dB more than learned. That looks like a voice
+     * and ducks or silences the reply, but it falls with the reply, so it never
+     * interrupts; the detector takes the new distance and stays quiet. */
+    for (unsigned k = 0; k < 2U; ++k) {
+        s = k ? learned : early;
+        barge_rearm(&s, &now);
+        barge_silences = 0;
+        unsigned ducks = 0;
+        for (i = 0; i < 20U; ++i) {
+            const kbx_barge_action_t action = barge_play(&s, &now, 100, (k ? rest_gap : early_gap) + 15.0f,
+                played, -100.0f, NULL);
+            assert(action != KBX_BARGE_COMMIT);
+            if (action == KBX_BARGE_DUCK) ++ducks;
+        }
+        assert(ducks + barge_silences >= 1U && ducks + barge_silences <= 3U);
     }
-    assert(kbx_barge_step(&s, coupling, echo + 12.0f, played, now) == KBX_BARGE_DUCK);
-    now += KBX_BARGE_DUCK_LAG_US;
-    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, echo + 12.0f,
-            played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_NONE);
+
+    /* A microphone at its limit says nothing, however long it lasts. */
+    s = learned;
+    barge_rearm(&s, &now);
+    for (i = 0; i < 200; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, 0.0f, played, true, now) == KBX_BARGE_NONE);
     }
-    assert(kbx_barge_step(&s, coupling, echo + 12.0f,
-        played - KBX_BARGE_DUCK_DB, now) == KBX_BARGE_COMMIT);
-    now += 20000;
 
     /* One loud frame (a door, a cough) never even ducks. */
     barge_rearm(&s, &now);
-    assert(kbx_barge_step(&s, coupling, echo + 40.0f, played, now) == KBX_BARGE_NONE);
-    assert(kbx_barge_step(&s, coupling, echo, played, now + 20000) == KBX_BARGE_NONE);
-    assert(s.run == 0);
-    now += 40000;
+    assert(kbx_barge_step(&s, 0.0f, played, false, now) == KBX_BARGE_NONE);
+    now += 20000;
+    assert(barge_play(&s, &now, 100, rest_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+
+    /* Nor does a click of 60 ms end a reply that is ducked already. */
+    s = early;
+    barge_rearm(&s, &now);
+    assert(barge_play(&s, &now, 100, early_gap, played, played + early_gap + 12.0f, NULL) == KBX_BARGE_DUCK);
+    assert(barge_play(&s, &now, 20, early_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    assert(s.ducked);
+    assert(barge_play(&s, &now, 3, early_gap, played, played + 20.0f, NULL) == KBX_BARGE_NONE);
+    assert(barge_play(&s, &now, 100, early_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    assert(!s.ducked);
+    s = learned;
+
+    /* A person who already speaks when the detector starts over is not the room. */
+    kbx_barge_listen_to_room(&s);
+    kbx_barge_arm(&s, now);
+    for (i = 0; i < 50; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, -65.0f, KBX_BARGE_SILENCE_DBFS, false, now) == KBX_BARGE_NONE);
+    }
+    kbx_barge_arm(&s, now);
+    for (i = 0; i < 14; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, -30.0f, KBX_BARGE_SILENCE_DBFS, false, now) == KBX_BARGE_NONE);
+    }
+    assert(s.room.floor_dbfs < -64.0f);
+
+    /* A quiet room in a pause of the reply is not a voice either. */
+    barge_rearm(&s, &now);
+    for (i = 0; i < 500; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, KBX_BARGE_FLOOR_DBFS - 6.0f,
+            KBX_BARGE_SILENCE_DBFS, false, now) == KBX_BARGE_NONE);
+    }
 
     /* A loud room (a fan beside the box) while the reply is on its way: nothing
      * plays yet, so only the room itself tells it from a voice. */
@@ -466,23 +464,66 @@ static void barge_in_decision(void)
     kbx_barge_listen_to_room(&s);
     kbx_barge_arm(&s, now);
     for (i = 0; i < 500; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, fan + (float)(i % 5U) - 2.0f,
-            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+        assert(kbx_barge_step(&s, fan + (float)(i % 5U) - 2.0f,
+            KBX_BARGE_SILENCE_DBFS, false, now) == KBX_BARGE_NONE);
+    }
+    /* A sound of 400 ms does not cost the answer that is on its way ... */
+    kbx_barge_action_t action = KBX_BARGE_NONE;
+    for (i = 0; i < 70U; ++i, now += 20000) {
+        action = kbx_barge_step(&s, i < 20U ? fan + 20.0f : fan, KBX_BARGE_SILENCE_DBFS, false, now);
+        assert(action != KBX_BARGE_COMMIT);
+    }
+    /* ... and neither does the microphone coming back from the gate of a cue. */
+    kbx_barge_listen_to_room(&s);
+    kbx_barge_arm(&s, now);
+    for (i = 0; i < 100U; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, i < 18U ? KBX_BARGE_SILENCE_DBFS : fan, KBX_BARGE_SILENCE_DBFS,
+            false, now) == KBX_BARGE_NONE);
     }
     /* A person who goes on talking in that room still gets in. */
-    for (i = 0; i + 1U < KBX_BARGE_DUCK_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, fan + 16.0f,
-            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+    for (i = 0; i < 50U && action != KBX_BARGE_COMMIT; ++i, now += 20000) {
+        action = kbx_barge_step(&s, fan + 20.0f, KBX_BARGE_SILENCE_DBFS, false, now);
     }
-    assert(kbx_barge_step(&s, coupling, fan + 16.0f,
-        KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_DUCK);
-    now += KBX_BARGE_DUCK_LAG_US;
-    for (i = 0; i + 1U < KBX_BARGE_COMMIT_FRAMES; ++i, now += 20000) {
-        assert(kbx_barge_step(&s, coupling, fan + 16.0f,
-            KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_NONE);
+    assert(action == KBX_BARGE_COMMIT);
+
+    /* The same room, first heard in a pause of a reply that played from the
+     * start: its first frame is the room, not a voice. */
+    s = learned;
+    s.room_known = false;
+    kbx_barge_listen_to_room(&s);
+    kbx_barge_arm(&s, now);
+    assert(barge_play(&s, &now, 100, rest_gap, played, -100.0f, NULL) == KBX_BARGE_NONE);
+    for (i = 0; i < 100; ++i, now += 20000) {
+        assert(kbx_barge_step(&s, fan + (float)(i % 5U) - 2.0f,
+            KBX_BARGE_SILENCE_DBFS, false, now) == KBX_BARGE_NONE);
     }
-    assert(kbx_barge_step(&s, coupling, fan + 16.0f,
-        KBX_BARGE_SILENCE_DBFS, now) == KBX_BARGE_COMMIT);
+
+    /* The filter itself: noise through a short path, 20 dB louder than it was
+     * played, is taken out once learned; a second sound on top is left. */
+    static kbx_echo_filter_t filter;
+    static int16_t heard[320], sent[320], rest[320];
+    static float line[48];
+    uint32_t noise = 1U;
+    kbx_echo_filter_reset(&filter);
+    for (unsigned f = 0; f < 200U; ++f) {
+        const bool voice = f >= 190U;
+        for (i = 0; i < 320U; ++i) {
+            noise = noise * 1664525U + 1013904223U;
+            sent[i] = (int16_t)((int32_t)(noise >> 22) - 512);
+            memmove(line + 1, line, 47U * sizeof(line[0]));
+            line[0] = (float)sent[i];
+            const float echo = 9.0f * line[24] - 4.0f * line[27] + 2.0f * line[40];
+            heard[i] = (int16_t)(echo + (voice ? ((i / 20U) % 2U ? 1500.0f : -1500.0f) : 0.0f));
+        }
+        kbx_echo_filter_run(&filter, heard, sent, voice ? KBX_ECHO_STEP_SLOW : KBX_ECHO_STEP_FAST, rest);
+        if (voice) kbx_echo_filter_undo(&filter);
+        const float removed = kbx_barge_rms_dbfs(heard, 320) - kbx_barge_rms_dbfs(rest, 320);
+        if (f == 189U) assert(removed > 30.0f);
+        if (voice) assert(kbx_barge_rms_dbfs(rest, 320) > -28.0f && kbx_barge_rms_dbfs(rest, 320) < -25.0f);
+    }
+    assert(!kbx_echo_filter_clipped(sent));
+    heard[5] = INT16_MIN;
+    assert(kbx_echo_filter_clipped(heard));
 }
 
 int main(void)

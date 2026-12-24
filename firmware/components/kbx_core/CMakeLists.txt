@@ -2,7 +2,7 @@
 # sync, the LAN console and the panic record.
 idf_component_register(
     SRCS "cloud_auth.c" "device_config.c" "display_design.c" "edge_sync.c" "feed_popup.c" "first_setup.c" "fw_ota.c" "fw_update_manifest.c"
-         "i18n.c" "i18n_table.c" "lan_console.c" "box_status.c" "secure_zero.c" "panic_record.c"
+         "i18n.c" "i18n_table.c" "lan_console.c" "box_status.c" "secure_zero.c" "panic_record.c" "wifi_handover.c"
     INCLUDE_DIRS "include"
     REQUIRES lvgl
     PRIV_REQUIRES kbx_audio kbx_board kbx_display kbx_net kbx_voice kbx_wake

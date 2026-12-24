@@ -5,16 +5,15 @@
 
 #include <string.h>
 
+#include "display_profile.h"
 #include "ui_theme.h"
 
-#define PILL_H        34
-#define PILL_PAD_X    16
+/* Heights and paddings that follow the panel's size class. */
+#define P             kbx_display_profile()
 #define PILL_GAP      8
 #define PILL_DOT      9
-#define PILL_TEXT_MAX 196   /* widest text that keeps the pill inside the bottom chord */
-#define BTN_H         40
-#define BTN_R         14
 #define SPIN_DOT      5
+#define SPIN_GAP      4
 #define SPIN_PERIOD   600   /* ms per half cycle (1.2 s loop, mockup) */
 
 static lv_color_t c(uint32_t hex) { return lv_color_hex(hex); }
@@ -40,6 +39,17 @@ lv_obj_t *kbx_sheet(lv_obj_t *parent)
     return s;
 }
 
+lv_obj_t *kbx_column(lv_obj_t *parent, int width)
+{
+    lv_obj_t *o = kbx_box(parent);
+    lv_obj_set_size(o, width, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(o, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(o, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(o, P->gap, 0);
+    lv_obj_center(o);
+    return o;
+}
+
 lv_obj_t *kbx_label(lv_obj_t *parent, i18n_font_size_t size, uint32_t color)
 {
     lv_obj_t *l = lv_label_create(parent);
@@ -49,6 +59,13 @@ lv_obj_t *kbx_label(lv_obj_t *parent, i18n_font_size_t size, uint32_t color)
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(l, "");
     return l;
+}
+
+/* One line; a longer text ends in "...". `room` is the control's height. */
+static void one_line(lv_obj_t *l, int room)
+{
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_height(l, room * 2 / 3 + 2, 0);
 }
 
 lv_obj_t *kbx_text_block(lv_obj_t *parent, i18n_font_size_t size, uint32_t color, int width)
@@ -73,12 +90,12 @@ void kbx_pill_create(kbx_pill_t *p, lv_obj_t *parent)
     p->kind = (kbx_pill_kind_t)-1;
     lv_obj_t *o = kbx_box(parent);
     p->obj = o;
-    lv_obj_set_height(o, PILL_H);
+    lv_obj_set_height(o, P->pill_h);
     lv_obj_set_width(o, LV_SIZE_CONTENT);
-    lv_obj_set_style_radius(o, PILL_H / 2, 0);
+    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(o, 1, 0);
-    lv_obj_set_style_pad_hor(o, PILL_PAD_X, 0);
+    lv_obj_set_style_pad_hor(o, P->pill_pad, 0);
     lv_obj_set_style_pad_column(o, PILL_GAP, 0);
     lv_obj_set_flex_flow(o, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(o, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -95,12 +112,12 @@ void kbx_pill_create(kbx_pill_t *p, lv_obj_t *parent)
     lv_obj_add_flag(p->icon, LV_OBJ_FLAG_HIDDEN);
 
     p->text = kbx_label(o, I18N_FONT_16, KBX_COL_TEXT_MID);
-    lv_obj_set_style_max_width(p->text, PILL_TEXT_MAX, 0);
-    lv_label_set_long_mode(p->text, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_max_width(p->text, P->pill_w - 2 * P->pill_pad, 0);
+    one_line(p->text, P->pill_h);
 
     lv_obj_t *row = kbx_box(o);
     lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_column(row, 4, 0);
+    lv_obj_set_style_pad_column(row, SPIN_GAP, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     for (int i = 0; i < 3; i++) {
         lv_obj_t *d = kbx_box(row);
@@ -139,8 +156,19 @@ void kbx_pill_set(kbx_pill_t *p, uint32_t dot, const char *icon, const char *tex
             lv_obj_set_style_bg_color(p->dot, dc, 0);
         }
     }
-    kbx_set_hidden(p->icon, icon == NULL);
     if (icon) kbx_set_text(p->icon, icon);
+    /* The words come first: on a narrow face the symbol gives way to them. */
+    int room = P->pill_w - 2 * P->pill_pad - (dot ? PILL_DOT + PILL_GAP : 0) -
+        (p->spinning ? 3 * SPIN_DOT + 2 * SPIN_GAP + PILL_GAP : 0);
+    if (icon) {
+        lv_point_t words, sign;
+        lv_text_get_size(&words, text, lv_obj_get_style_text_font(p->text, 0), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        lv_text_get_size(&sign, icon, &lv_font_montserrat_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+        if (words.x + sign.x + PILL_GAP > room) icon = NULL;
+        else room -= sign.x + PILL_GAP;
+    }
+    kbx_set_hidden(p->icon, icon == NULL);
+    if (lv_obj_get_style_max_width(p->text, 0) != room) lv_obj_set_style_max_width(p->text, room, 0);
     kbx_set_text(p->text, text);
 }
 
@@ -175,7 +203,8 @@ void kbx_button_set_kind(lv_obj_t *b, lv_obj_t *label, kbx_btn_kind_t kind)
     lv_opa_t bg_opa = LV_OPA_COVER;
     int bw = 1;
     if (kind == KBX_BTN_PRIMARY) {
-        bg = KBX_COL_BRAND; line = KBX_COL_BRAND; txt = KBX_COL_BG;
+        bg = line = P->mono ? KBX_COL_TEXT_HI : KBX_COL_BRAND;   /* 1-bit: solid ink, not a dither */
+        txt = KBX_COL_BG;
     } else if (kind == KBX_BTN_TEXT) {
         bg_opa = LV_OPA_TRANSP; bw = 0; txt = KBX_COL_TEXT_MID;
     }
@@ -192,15 +221,15 @@ lv_obj_t *kbx_button(lv_obj_t *parent, kbx_btn_kind_t kind, int width,
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_remove_style_all(b);
     lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_SCROLL_ON_FOCUS);
-    lv_obj_set_size(b, width, BTN_H);
-    lv_obj_set_style_radius(b, BTN_R, 0);
+    lv_obj_set_size(b, width, P->btn_h);
+    lv_obj_set_style_radius(b, P->btn_h * 7 / 20, 0);
     /* Pressed feedback: a short opacity dip, no shadow, no transform. */
     lv_obj_set_style_opa(b, LV_OPA_70, LV_STATE_PRESSED);
     lv_obj_set_style_opa(b, LV_OPA_40, LV_STATE_DISABLED);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
     lv_obj_t *l = kbx_label(b, I18N_FONT_16, KBX_COL_TEXT_HI);
     lv_obj_set_width(l, width - 16);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+    one_line(l, P->btn_h);
     lv_obj_center(l);
     kbx_button_set_kind(b, l, kind);
     if (label_out) *label_out = l;

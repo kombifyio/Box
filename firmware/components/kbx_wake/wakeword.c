@@ -94,7 +94,7 @@ typedef enum {
 } wake_engine_t;
 typedef struct {
     const char *id;       /* KBX wake phrase <id>, NVS value is the index */
-    const char *phrase;   /* shown in Quick Settings and logs */
+    const char *phrase;   /* shown in the settings and logs */
     wake_engine_t engine;
     const char *model;    /* esp-sr model directory name, or the .tflite name */
     const char *tag;      /* model tag in the NVS keys: mww = first 6 hex digits of the pinned
@@ -391,8 +391,7 @@ static int recent_peak_dbfs(void)
 static bool may_observe(void)
 {
     /* With echo cancellation the detector also listens while a reply or a
-     * cue plays (even though full-duplex AEC keeps net_ws_talk_active() true),
-     * so the wake word interrupts the reply (barge-in). Ordinary listening
+     * cue plays, so the wake word interrupts the reply (barge-in). Ordinary listening
      * without playback stays excluded. */
     const bool duplex = audio_aec_active();
     if (audio_is_muted()) {

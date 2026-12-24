@@ -2,19 +2,21 @@
  * kombify box - UI 2 voice scene (mockup frames R-1, R-3 ... R-7, R-11).
  *
  * Two designs (display_design.h, an account setting; the running one is fixed
- * at start): "classic" and "watch" (the Pixel Watch design language: on the
- * RLCD two solid rims, ui_home_watch.c).
+ * at start): "classic" and "watch" (the Pixel Watch design language). Every
+ * position and size comes from the display profile, which is computed from the
+ * panel (display_profile.h); this file knows no board and no pixel position.
  *
- * Round face (both designs): the Aura Orb fills the display and its
- * coloured ring is the one status ring (state colour, level halo, red when
- * muted); there is no second edge ring. Time, chips, caption and the status
- * pill sit inside the ring, upright, around the centred kombify mark.
+ * Round panel: the Aura Orb fills the display and its coloured ring is the one
+ * status ring (state colour, level halo, red when muted); there is no second
+ * edge ring. Time, chips, front text and the status pill sit inside the ring,
+ * upright, around the centred kombify mark.
+ * Rect panel: the orb sits between two rims (ui_rim.c) that carry time and
+ * status at the top and the pill at the bottom.
  *
- * Zones (display profile): stage (Aura Orb with the kombify rosette), top
- * chrome (time + Wi-Fi in idle, the mute or conversation chip otherwise),
- * caption (transcript or a one-line message), bottom status pill. The error
- * state (R-11) swaps caption and pill for one localized line, a retry pill
- * and the short reason code.
+ * Zones: stage (Aura Orb with the kombify rosette), top chrome (time + Wi-Fi in
+ * idle, the mute or conversation chip otherwise), front (the one text before
+ * the dimmed orb: reply, info line or error), bottom status pill. The error
+ * state (R-11) replaces the pill with a retry button.
  *
  * Every LVGL mutation happens in the scene timer; values are compared with
  * what is drawn so an idle box does not redraw (QSPI budget).
@@ -36,6 +38,7 @@
 #include "display_design.h"
 #include "display_profile.h"
 #include "esp_system.h"
+#include "fw_ota.h"
 #include "i18n.h"
 #include "net_wifi.h"
 #include "net_ws.h"
@@ -47,62 +50,51 @@
 #include "sdkconfig.h"
 #endif
 #endif
-#if CONFIG_KBX_HOME_SCREEN
 #include "ui_home.h"
-#endif
-/* The host preview has no sdkconfig and retains its round touch profile. */
-#if !defined(ESP_PLATFORM) && !defined(CONFIG_KBX_BOARD_ID)
-#define UI_HAS_TOUCH 1
-#elif CONFIG_KBX_INPUT_TOUCH
-#define UI_HAS_TOUCH 1
+#include "ui_rim.h"
+#include "wakeword.h"
+/* What an image can leave out: a board image holds one panel, the host preview
+ * all of them. The conditions below are then constant and the unused layout is
+ * not linked. */
+#if !defined(ESP_PLATFORM)
+#define MAY_RIMS  1
+#define MAY_HOME  1
+#define MAY_MONO  1
 #else
-#define UI_HAS_TOUCH 0
+#if CONFIG_KBX_DISPLAY_SHAPE_RECT
+#define MAY_RIMS  1
+#else
+#define MAY_RIMS  0
 #endif
-/* Without touch there are no Quick Settings to read the wake phrase from: the
+#if CONFIG_KBX_HOME_SCREEN
+#define MAY_HOME  1
+#else
+#define MAY_HOME  0
+#endif
+#if CONFIG_KBX_DISPLAY_MONO
+#define MAY_MONO  1
+#else
+#define MAY_MONO  0
+#endif
+#endif
+#define RIMS      (MAY_RIMS && P->rims)       /* rim layout runs */
+#define MONO      (MAY_MONO && P->mono)
+/* Without touch there is no settings list to read the wake phrase from: the
  * idle scene names it in one quiet line, and the pill names the new one for a
  * moment after the BOOT double-tap changed it (buttons.c). Touch boards keep
  * their look. */
-#define UI_WAKE_LINE (!UI_HAS_TOUCH)
-#if UI_WAKE_LINE
-#include "wakeword.h"
-/* Watch design on the wide panel: the line sits in the paper gap between the
- * idle mark (124 px rosette centred on the stage at y 150, ends at y 212) and
- * the bottom rim (from y 252). The classic design centres it on the bottom
- * zone (profile pill_cy), below the room display. */
-#define WAKE_LINE_WATCH_CY  232
-#endif
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-/* Wide RLCD voice scene: a small orb top left, dimmed
- * behind the reply overlay, and the one current sentence (the user's or the
- * agent's, never a log) in a large bubble in front (28 px Latin, up to 6
- * lines). The user's bubble is solid ink with paper text and sits right, the
- * agent's is outlined and sits left; all text is solid ink so it reads from
- * across the room on the 1-bit panel. */
-#define CAP_BUF           640
+#define WAKE_LINE (!P->touch)
+
+#define CAP_BUF           640   /* as long as the transcript the voice layer keeps (net_ws CAPTION_MAX 600) */
+#define FRONT_LINES_MAX   6     /* the font steps down first */
+/* 1-bit panel: the sentence sits in a bubble, the user's in solid ink on the
+ * right, the agent's outlined on the left; all text is solid ink so it reads
+ * from across the room. Colour panels show it centred on the dimmed orb. */
 #define BUB_PAD_H         12
 #define BUB_PAD_V         8
 #define BUB_RADIUS        16
-#define CUR_W             368
-#define CUR_BOTTOM        252                 /* the bubble ends above the pill */
-/* Classic: up to 6 lines in a bubble above the pill. Watch: the bubble is
- * centred between the rims (48 .. 252), up to 5 lines. */
-static int s_cur_h = CUR_BOTTOM - 16;
-static int s_max_lines = 6;                   /* the font steps down first */
-#define CUR_H             s_cur_h
-#define CAPTION_MAX_LINES s_max_lines
-static lv_obj_t *s_cur_bub;
-static int s_cap_kind = NET_WS_CAPTION_NONE;
-#else
-/* Round touch: the reply overlay is a centred label over the dimmed orb, as
- * many lines as fit the face inside the ring above the state pill: the block
- * is centred REPLY_RAISE px above the stage, so its 124 px end at y 228, above
- * the pill (top 237), and its corners stay inside the ring (r < 133). */
-#define CAPTION_MAX_LINES 4
-#define CAP_BUF           640   /* as long as the transcript the voice layer keeps (net_ws CAPTION_MAX 600) */
-#define REPLY_H           124
-#define REPLY_RAISE       14
-static lv_obj_t *s_reply;
-#endif
+static lv_obj_t *s_bubble;                    /* 1-bit panel only */
+static int s_cap_kind = NET_WS_CAPTION_NONE;  /* whose words the bubble is styled for */
 extern const lv_font_t kbx_lat_28;
 
 static const char *TAG = "kbx_display";
@@ -113,28 +105,19 @@ static const char *TAG = "kbx_display";
 #define MIC_VISUAL_NOISE_FLOOR 4
 /* Owner's region until a device setting exists; POSIX TZ for Europe/Berlin. */
 #define KBX_DEFAULT_TZ      "CET-1CEST,M3.5.0,M10.5.0/3"
-/* Round face: the widest pill content (216 px pill minus its 2 x 16 px
- * padding) that keeps the pill's ends inside the ring (r 133 at the pill's
- * centre line y 254); a dot, an icon or the spinner take their share of it
- * (ui_style.c: dot 9 px, spinner 23 px, symbol about 18 px, each + 8 px gap). */
-#define FACE_PILL_TEXT_MAX  184
-#define FACE_PILL_DOT_W     17
-#define FACE_PILL_ICON_W    26
-#define FACE_PILL_SPIN_W    31
 
 static const kbx_display_profile_t *P;
 static bool s_watch;                       /* the watch design runs (kbx_design) */
 static bool s_face;                        /* round face: everything inside the orb's ring */
+static bool s_home;                        /* the room display owns the idle screen */
 static uint32_t s_design_idle_since_ms;
 static lv_obj_t *s_chrome, *s_time, *s_wifi, *s_bat;
 static kbx_pill_t s_top;
-static lv_obj_t *s_caption;
+static lv_obj_t *s_front;                  /* reply or info line */
 static lv_obj_t *s_hint;
 static kbx_pill_t s_pill;
 static lv_obj_t *s_err_line, *s_err_btn, *s_err_btn_lbl;
-#if UI_WAKE_LINE
-static lv_obj_t *s_wake;                   /* idle line: the active wake phrase */
-#endif
+static lv_obj_t *s_wake;                   /* idle line without touch: the active wake phrase */
 
 static int s_talk_uses;
 static bool s_was_talking;
@@ -159,25 +142,11 @@ static uint32_t lead_hex(aura_state_t s)
     return lv_color_to_u32(aura_orb_lead_color(s)) & 0xFFFFFF;
 }
 
-/* Round face: cap the pill text so the whole pill stays inside the ring;
- * longer text ends in "..." (the label's long mode). marks_w = the width the
- * dot, icon and spinner take. Set only on change (style setters redraw). */
-static void face_pill_fit(int marks_w)
-{
-    static int s_text_max = -1;
-    if (!s_face) return;
-    int m = FACE_PILL_TEXT_MAX - marks_w;
-    if (m == s_text_max) return;
-    lv_obj_set_style_max_width(s_pill.text, m, 0);
-    s_text_max = m;
-}
-
-#if UI_WAKE_LINE
 /* The active wake phrase in the device language: with the label for the idle
  * line ("Wake word "Hey Kubi""), or the quoted phrase alone for the pill after
  * a key changed it. False, and nothing to show, while the wake word is
- * switched off. The phrase is a name and stays untranslated, as in the Quick
- * Settings row. */
+ * switched off. The phrase is a name and stays untranslated, as in the
+ * settings. */
 static bool wake_text(char *out, size_t cap, bool with_label)
 {
     wakeword_status_t ws;
@@ -191,7 +160,6 @@ static bool wake_text(char *out, size_t cap, bool with_label)
     }
     return true;
 }
-#endif
 
 /* Draw nothing for a character the face cannot show (LVGL would draw an
  * empty box): spaces of odd widths become a plain space, zero-width marks and
@@ -277,10 +245,9 @@ static void caption_fit_h(char *text, const lv_font_t *font, int width, int avai
     memcpy(text + cut, "\xE2\x80\xA6", 4);
 }
 
-static void caption_fit(char *text, const lv_font_t *font, int width, int avail_h)
-{
-    caption_fit_h(text, font, width, avail_h, CAPTION_MAX_LINES);
-}
+/* Room of the front text; a bubble takes its padding off. */
+static int front_w(void) { return P->front_w - (MONO ? 2 * BUB_PAD_H : 0); }
+static int front_h(void) { return P->front_h - (MONO ? 2 * BUB_PAD_V : 0); }
 
 /* Length of the sentence terminator at p (ASCII, ellipsis, ideographic and
  * Arabic marks), 0 when p is not one. */
@@ -338,7 +305,8 @@ static void clock_text(char *out, size_t cap)
 /* Largest face that shows the whole sentence in the reply overlay (long
  * answers at 28 px kept rewrapping a few words): the 28 px
  * Latin face (ui_theme.h KBX_REPLY_FONT_PX), then the 20 and 16 px faces of
- * the locale; the last one shows the newest lines. */
+ * the locale; the last one shows the newest lines. The smallest panels start
+ * at the 20 px face: 28 px leaves them about one word per line. */
 static const lv_font_t *caption_font_for(const char *text, int width, int avail_h)
 {
     const i18n_locale_t loc = i18n_locale();
@@ -346,8 +314,11 @@ static const lv_font_t *caption_font_for(const char *text, int width, int avail_
                        loc == I18N_LOCALE_HI;
     const lv_font_t *faces[3];
     int n = 0;
-    if (latin) faces[n++] = &kbx_lat_28;
-    faces[n++] = i18n_font(I18N_FONT_20);
+    if (latin && P->size > KBX_SIZE_XS) faces[n++] = &kbx_lat_28;
+    /* On a large panel the 20 px step already is the 28 px face. */
+    faces[n] = i18n_font(I18N_FONT_20);
+    if (n && faces[n] == faces[0]) faces[n] = i18n_font(I18N_FONT_18);
+    n++;
     faces[n++] = i18n_font(I18N_FONT_16);
     for (int i = 0; i < n - 1; i++) {
         lv_point_t sz;
@@ -357,57 +328,44 @@ static const lv_font_t *caption_font_for(const char *text, int width, int avail_
     return faces[n - 1];
 }
 
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-/* A chat bubble sized to its text (up to max_w); label is moved in, or a
- * new one is created when NULL. */
+/* A chat bubble sized to its text (up to max_w); the label moves in. */
 static lv_obj_t *bubble_create(lv_obj_t *scr, lv_obj_t *label, int max_w)
 {
-    lv_obj_t *bub = lv_obj_create(scr);
-    lv_obj_remove_style_all(bub);
+    lv_obj_t *bub = kbx_box(scr);
     lv_obj_set_size(bub, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_style_radius(bub, BUB_RADIUS, 0);
     lv_obj_set_style_bg_opa(bub, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_hor(bub, BUB_PAD_H, 0);
     lv_obj_set_style_pad_ver(bub, BUB_PAD_V, 0);
-    lv_obj_remove_flag(bub, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    if (!label) {
-        label = lv_label_create(bub);
-        lv_obj_remove_style_all(label);
-    } else {
-        lv_obj_set_parent(label, bub);
-    }
+    lv_obj_set_parent(label, bub);
     lv_obj_set_width(label, LV_SIZE_CONTENT);
     lv_obj_set_style_max_width(label, max_w - 2 * BUB_PAD_H, 0);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_set_style_text_line_space(label, 4, 0);
     lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_align(label, LV_ALIGN_TOP_LEFT, 0, 0);   /* drop the scene's TOP_MID */
+    lv_obj_align(label, LV_ALIGN_TOP_LEFT, 0, 0);   /* drop the scene's CENTER */
     lv_obj_add_flag(bub, LV_OBJ_FLAG_HIDDEN);
     return bub;
 }
 
-/* The user's words: solid ink, paper text, right. The agent: outlined,
- * ink text, left. y is the top (previous) or the bottom edge (current). */
-static void bubble_style(lv_obj_t *bub, lv_obj_t *label, int kind, int x, int y, bool bottom)
+/* The user's words: solid ink, paper text. The agent's: outlined, ink text.
+ * Between rims the bubble is centred on the front zone; otherwise it stands on
+ * the zone's floor, the user's right and the agent's left. */
+static void bubble_style(int kind)
 {
     const bool user = kind == NET_WS_CAPTION_INPUT;
-    lv_obj_set_style_bg_color(bub, lv_color_hex(user ? KBX_COL_TEXT_HI : KBX_COL_BG), 0);
-    lv_obj_set_style_border_color(bub, lv_color_hex(KBX_COL_TEXT_HI), 0);
-    lv_obj_set_style_border_width(bub, user ? 0 : 2, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(user ? KBX_COL_BG : KBX_COL_TEXT_HI), 0);
-    if (s_watch) {
-        /* centred on the stage, in front of the dimmed orb */
-        lv_obj_align(bub, LV_ALIGN_CENTER, 0, (int)P->stage_cy - (int)P->h / 2);
+    if (kind == s_cap_kind) return;
+    s_cap_kind = kind;
+    lv_obj_set_style_bg_color(s_bubble, lv_color_hex(user ? KBX_COL_TEXT_HI : KBX_COL_BG), 0);
+    lv_obj_set_style_border_color(s_bubble, lv_color_hex(KBX_COL_TEXT_HI), 0);
+    lv_obj_set_style_border_width(s_bubble, user ? 0 : 2, 0);
+    lv_obj_set_style_text_color(s_front, lv_color_hex(user ? KBX_COL_BG : KBX_COL_TEXT_HI), 0);
+    if (RIMS) {
+        lv_obj_align(s_bubble, LV_ALIGN_CENTER, 0, (int)P->front_cy - (int)P->h / 2);
         return;
     }
-    if (bottom) {
-        lv_obj_align(bub, user ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_BOTTOM_LEFT, user ? -x : x, y - 300);
-    } else {
-        lv_obj_align(bub, user ? LV_ALIGN_TOP_RIGHT : LV_ALIGN_TOP_LEFT, user ? -16 : x, y);
-    }
+    const int floor = (int)P->front_cy + P->front_h / 2 - (int)P->h;
+    lv_obj_align(s_bubble, user ? LV_ALIGN_BOTTOM_RIGHT : LV_ALIGN_BOTTOM_LEFT, user ? -P->margin : P->margin, floor);
 }
-#endif
 
 /* ---------------------------------------------------------------- tick */
 
@@ -466,22 +424,17 @@ static bool error_tick(bool allowed, bool *retry)
             s_shown_epoch = i18n_epoch();
             /* One sentence of the Box's own per error kind, in the device language; the
              * server's text and the code go to the log only (net_ws.c, below). It is set
-             * in the 20 px face when it fits the free zone, else in 16 px from higher up;
+             * in the 20 px face when it fits the front zone, else in 16 px;
              * what still does not fit ends on a whole word with an ellipsis. */
             static char msg[200];
             strlcpy(msg, i18n_str(error_message(&e)), sizeof(msg) - 4);
             caption_sanitize(msg, i18n_font(I18N_FONT_20));
-            const int err_floor = P->pill_cy - 16 - 6;
-            const int top20 = P->caption_y - 6;
             lv_point_t sz;
-            lv_text_get_size(&sz, msg, i18n_font(I18N_FONT_20), 0, 2, P->caption_w + 12, LV_TEXT_FLAG_NONE);
-            const bool small = sz.y > err_floor - top20;
-            const i18n_font_size_t fs = small ? I18N_FONT_16 : I18N_FONT_20;
-            const int err_top = small ? top20 - 28 : top20;
+            lv_text_get_size(&sz, msg, i18n_font(I18N_FONT_20), 0, 4, P->front_w, LV_TEXT_FLAG_NONE);
+            const i18n_font_size_t fs = sz.y > P->front_h ? I18N_FONT_16 : I18N_FONT_20;
             i18n_style_label(s_err_line, fs);
-            lv_obj_align(s_err_line, LV_ALIGN_TOP_MID, 0, err_top);
             i18n_style_label(s_err_btn_lbl, I18N_FONT_16);
-            caption_fit_h(msg, i18n_font(fs), P->caption_w + 12, err_floor - err_top, 8);
+            caption_fit_h(msg, i18n_font(fs), P->front_w, P->front_h, 8);
             lv_label_set_text(s_err_line, msg);
             lv_label_set_text(s_err_btn_lbl, i18n_str(I18N_UI2_RETRY));
             char code[KBX_VOICE_ERROR_SHORT_MAX];
@@ -527,29 +480,13 @@ static void scene_timer_cb(lv_timer_t *timer)
     bool relocale = s_epoch != i18n_epoch();
     if (relocale) {
         s_epoch = i18n_epoch();
-        i18n_style_label(s_caption, I18N_FONT_18);
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-        {
-            const i18n_locale_t loc = i18n_locale();
-            if (loc == I18N_LOCALE_EN || loc == I18N_LOCALE_DE || loc == I18N_LOCALE_ES ||
-                loc == I18N_LOCALE_HI) {
-                lv_obj_set_style_text_font(s_caption, &kbx_lat_28, 0);
-            } else {
-                i18n_style_label(s_caption, I18N_FONT_20);
-            }
-        }
-#else
-        i18n_style_label(s_reply, I18N_FONT_20);
-        lv_obj_set_style_base_dir(s_reply, LV_BASE_DIR_AUTO, 0);
-#endif
         /* transcripts follow their own script direction, not the locale's */
-        lv_obj_set_style_base_dir(s_caption, LV_BASE_DIR_AUTO, 0);
+        i18n_style_label(s_front, I18N_FONT_20);
+        lv_obj_set_style_base_dir(s_front, LV_BASE_DIR_AUTO, 0);
         i18n_style_label(s_hint, I18N_FONT_16);
         i18n_style_label(s_pill.text, I18N_FONT_16);
         i18n_style_label(s_top.text, I18N_FONT_16);
-#if UI_WAKE_LINE
-        i18n_style_label(s_wake, I18N_FONT_16);
-#endif
+        if (s_wake) i18n_style_label(s_wake, I18N_FONT_16);
     }
 
     ui_transient_t tr;
@@ -574,9 +511,11 @@ static void scene_timer_cb(lv_timer_t *timer)
 
     /* A design chosen in the settings takes effect through a clean restart
      * once the box has been out of a conversation for a few seconds (the
-     * applied settings revision is stored by then). */
+     * applied settings revision is stored by then). A running firmware update
+     * ends in a restart of its own, and a restart in the middle loses it. */
     if (kbx_design_restart_needed()) {
-        const bool busy = net_ws_talk_active() || connecting || host_active || audio_is_speaking();
+        const bool busy = net_ws_talk_active() || connecting || host_active || audio_is_speaking() ||
+                          ui_settings_is_open() || fw_ota_is_busy();
         if (busy) s_design_idle_since_ms = 0;
         else if (!s_design_idle_since_ms) s_design_idle_since_ms = now_ms | 1U;
         else if (now_ms - s_design_idle_since_ms > 4000) {
@@ -630,7 +569,7 @@ static void scene_timer_cb(lv_timer_t *timer)
         if (!audio_speaker_ready()) sc.pill_id = I18N_STATE_SPEAKER_CHECK;
         else if (!net_ws_ready_for_talk()) sc.pill_id = I18N_STATUS_CONNECTING;
         /* "Tap to talk" only where there is something to tap */
-        else if (UI_HAS_TOUCH && s_talk_uses < TALK_TIP_USES) { sc.pill_id = I18N_UI2_TAP_TO_TALK; sc.pill_dot = false; }
+        else if (P->touch && s_talk_uses < TALK_TIP_USES) { sc.pill_id = I18N_UI2_TAP_TO_TALK; sc.pill_dot = false; }
     }
     if (sc.pill_id == I18N_STATUS_CONNECTING) sc.spinning = false;
     /* The Companion holds this turn (spoken Companion request): its answer takes
@@ -664,8 +603,8 @@ static void scene_timer_cb(lv_timer_t *timer)
 
     /* top chrome: mute chip > conversation chip > idle clock */
     bool idle = sc.aura == AURA_INACTIVE && !muted;
-    if (s_watch && P->shape == KBX_SHAPE_WIDE) {
-        /* RLCD watch: the rim carries the mute symbol and the conversation word */
+    if (RIMS) {
+        /* the rim carries the mute symbol and the conversation word */
         kbx_set_hidden(s_top.obj, true);
     } else if (muted) {
         kbx_pill_set_kind(&s_top, KBX_PILL_ALERT);
@@ -690,9 +629,9 @@ static void scene_timer_cb(lv_timer_t *timer)
         lv_obj_set_style_opa(s_wifi, wifi ? LV_OPA_COVER : LV_OPA_40, 0);
         s_wifi_drawn = wifi;
     }
-    if (s_watch && P->shape != KBX_SHAPE_WIDE) {
-        /* round watch face: the battery joins the time in the top rim,
-         * where the board has a gauge */
+    if (s_watch && !RIMS) {
+        /* round watch face: the battery joins the time where the board has a
+         * gauge */
         const int pct = battery_percent();
         char bat[24] = "";
         if (pct >= 0) {
@@ -704,32 +643,26 @@ static void scene_timer_cb(lv_timer_t *timer)
         kbx_set_text(s_bat, bat);
         kbx_set_hidden(s_bat, bat[0] == '\0');
     }
-    kbx_set_hidden(s_chrome, (s_watch && P->shape == KBX_SHAPE_WIDE) ||
+    kbx_set_hidden(s_chrome, RIMS ||
                              !(idle && !err && lv_obj_has_flag(s_top.obj, LV_OBJ_FLAG_HIDDEN)));
 
-    /* caption: info line > the one current sentence of the live transcript
-     * (reply overlay, with the orb dimmed behind it) */
+    /* front text: info line > the one current sentence of the live transcript,
+     * with the orb dimmed behind it */
     static EXT_RAM_BSS_ATTR char s_cap[CAP_BUF];
     static uint32_t s_cap_seq = UINT32_MAX;
     static int s_cap_info = -1;
-    bool cap_shown = false;
-    bool reply_shown = false;
+    bool front_shown = false;
     if (tr.info) {
         if (s_cap_info != (int)tr.info_id || relocale) {
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-            if (s_watch) {
-                if (s_cap_kind != NET_WS_CAPTION_OUTPUT) {
-                    bubble_style(s_cur_bub, s_caption, NET_WS_CAPTION_OUTPUT, 16, CUR_BOTTOM, true);
-                }
-                s_cap_kind = NET_WS_CAPTION_OUTPUT;
-            }
-#endif
-            lv_obj_set_style_text_color(s_caption, lv_color_hex(KBX_COL_TEXT_HI), 0);
-            lv_label_set_text(s_caption, i18n_str(tr.info_id));
+            if (MONO) bubble_style(NET_WS_CAPTION_OUTPUT);
+            else lv_obj_set_style_text_color(s_front, lv_color_hex(KBX_COL_TEXT_HI), 0);
+            i18n_style_label(s_front, I18N_FONT_18);
+            lv_obj_set_style_base_dir(s_front, LV_BASE_DIR_AUTO, 0);
+            lv_label_set_text(s_front, i18n_str(tr.info_id));
             s_cap_info = (int)tr.info_id;
             s_cap_seq = UINT32_MAX;
         }
-        cap_shown = true;
+        front_shown = true;
     } else if (sc.caption != NET_WS_CAPTION_NONE) {
         static EXT_RAM_BSS_ATTR char buf[CAP_BUF];   /* static PSRAM: small LVGL stack, short internal RAM */
         net_ws_caption_kind_t kind;
@@ -752,51 +685,35 @@ static void scene_timer_cb(lv_timer_t *timer)
                     char *sp = strchr(buf, ' ');
                     if (sp && sp - buf < 32) memmove(buf, sp + 1, strlen(sp + 1) + 1);
                 }
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-                if (kind != s_cap_kind) bubble_style(s_cur_bub, s_caption, kind, 16, CUR_BOTTOM, true);
-                s_cap_kind = kind;
-                const lv_font_t *f = caption_font_for(buf, CUR_W - 2 * BUB_PAD_H, CUR_H - 2 * BUB_PAD_V);
-                if (lv_obj_get_style_text_font(s_caption, 0) != f) lv_obj_set_style_text_font(s_caption, f, 0);
+                const lv_font_t *f = caption_font_for(buf, front_w(), front_h());
+                if (lv_obj_get_style_text_font(s_front, 0) != f) lv_obj_set_style_text_font(s_front, f, 0);
                 caption_sanitize(buf, f);
-                caption_fit(buf, f, CUR_W - 2 * BUB_PAD_H, CUR_H - 2 * BUB_PAD_V);
+                caption_fit_h(buf, f, front_w(), front_h(), FRONT_LINES_MAX);
                 strlcpy(s_cap, buf, sizeof(s_cap));
-                lv_label_set_text(s_caption, s_cap);
-#else
-                const lv_font_t *f = caption_font_for(buf, P->caption_w, REPLY_H);
-                if (lv_obj_get_style_text_font(s_reply, 0) != f) lv_obj_set_style_text_font(s_reply, f, 0);
-                caption_sanitize(buf, f);
-                caption_fit(buf, f, P->caption_w, REPLY_H);
-                strlcpy(s_cap, buf, sizeof(s_cap));
-                bool partial = kind == NET_WS_CAPTION_INPUT && !final && sc.aura == AURA_LISTENING;
-                lv_obj_set_style_text_color(s_reply,
-                    lv_color_hex(partial ? KBX_COL_TEXT_MID : KBX_COL_TEXT_HI), 0);
-                lv_label_set_text(s_reply, s_cap);
-#endif
+                if (MONO) {
+                    bubble_style(kind);
+                } else {
+                    bool partial = kind == NET_WS_CAPTION_INPUT && !final && sc.aura == AURA_LISTENING;
+                    lv_obj_set_style_text_color(s_front,
+                        lv_color_hex(partial ? KBX_COL_TEXT_MID : KBX_COL_TEXT_HI), 0);
+                }
+                lv_label_set_text(s_front, s_cap);
                 s_cap_seq = seq;
                 s_cap_info = -1;
             }
-            reply_shown = true;
+            front_shown = true;
         }
     }
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-    kbx_set_hidden(s_caption, !(cap_shown || reply_shown) || err);
-    kbx_set_hidden(s_cur_bub, !(cap_shown || reply_shown) || err);
-#else
-    kbx_set_hidden(s_caption, !cap_shown || err);
-    kbx_set_hidden(s_reply, !reply_shown || err);
-#endif
-    /* the watch design's big orb and the round face sit behind the info line
-     * and the error text too */
-    aura_orb_set_backdrop(s_watch || s_face ? (reply_shown || cap_shown || err) : (reply_shown && !err));
+    kbx_set_hidden(MONO ? s_bubble : s_front, !front_shown || err);
+    /* the orb steps back behind any front text; the small corner orb of the
+     * classic wide layout has none in front of it but a reply */
+    const bool behind = front_shown || err;
+    aura_orb_set_backdrop(MAY_HOME && P->shape == KBX_SHAPE_WIDE && !RIMS ? front_shown && !err && !tr.info : behind);
 
     /* bottom zone: lock hint > volume > wake phrase (a key changed it) > mute
      * hint > error > state pill; without touch the idle wake line below */
-#if UI_WAKE_LINE
     char wake_pill_text[64];
-    const bool wake_pill = tr.wake && wake_text(wake_pill_text, sizeof(wake_pill_text), false);
-#else
-    const bool wake_pill = false;
-#endif
+    const bool wake_pill = WAKE_LINE && tr.wake && wake_text(wake_pill_text, sizeof(wake_pill_text), false);
     char line[64];
     if (tr.lock) {
         if (tr.lock_remaining > 0) {
@@ -806,28 +723,23 @@ static void scene_timer_cb(lv_timer_t *timer)
             strlcpy(line, i18n_str(I18N_LOCK_UNLOCKED), sizeof(line));
         }
         kbx_pill_set_kind(&s_pill, KBX_PILL_NEUTRAL);
-        face_pill_fit(FACE_PILL_ICON_W);
-        kbx_pill_set(&s_pill, 0, LV_SYMBOL_EYE_CLOSE, line);
         kbx_pill_set_spinning(&s_pill, false);
+        kbx_pill_set(&s_pill, 0, LV_SYMBOL_EYE_CLOSE, line);
         kbx_set_hidden(s_pill.obj, false);
         kbx_set_hidden(s_hint, true);
     } else if (tr.volume) {
         snprintf(line, sizeof(line), "%u %%", (unsigned)audio_volume());
         kbx_pill_set_kind(&s_pill, KBX_PILL_BRAND);
-        face_pill_fit(FACE_PILL_ICON_W);
-        kbx_pill_set(&s_pill, 0, LV_SYMBOL_VOLUME_MAX, line);
         kbx_pill_set_spinning(&s_pill, false);
+        kbx_pill_set(&s_pill, 0, LV_SYMBOL_VOLUME_MAX, line);
         kbx_set_hidden(s_pill.obj, false);
         kbx_set_hidden(s_hint, true);
-#if UI_WAKE_LINE
     } else if (wake_pill) {
         kbx_pill_set_kind(&s_pill, KBX_PILL_BRAND);
-        face_pill_fit(0);
-        kbx_pill_set(&s_pill, 0, NULL, wake_pill_text);
         kbx_pill_set_spinning(&s_pill, false);
+        kbx_pill_set(&s_pill, 0, NULL, wake_pill_text);
         kbx_set_hidden(s_pill.obj, false);
         kbx_set_hidden(s_hint, true);
-#endif
     } else if (muted) {
         kbx_set_text(s_hint, i18n_str(I18N_UI2_HOLD_UNMUTE));
         kbx_set_hidden(s_hint, false);
@@ -841,9 +753,8 @@ static void scene_timer_cb(lv_timer_t *timer)
         kbx_pill_set_kind(&s_pill, KBX_PILL_NEUTRAL);
         uint32_t dot = !sc.pill_dot ? 0 :
             (sc.aura == AURA_INACTIVE ? lead_hex(AURA_CONNECTING) : lead_hex(sc.aura));
-        face_pill_fit((dot ? FACE_PILL_DOT_W : 0) + (sc.spinning ? FACE_PILL_SPIN_W : 0));
-        kbx_pill_set(&s_pill, dot, NULL, i18n_str(sc.pill_id));
         kbx_pill_set_spinning(&s_pill, sc.spinning);
+        kbx_pill_set(&s_pill, dot, NULL, i18n_str(sc.pill_id));
         kbx_set_hidden(s_pill.obj, false);
         kbx_set_hidden(s_hint, true);
     } else {
@@ -852,8 +763,7 @@ static void scene_timer_cb(lv_timer_t *timer)
         kbx_pill_set_spinning(&s_pill, false);
     }
     kbx_set_hidden(s_err_btn, !(err && retry && !tr.lock && !tr.volume && !wake_pill));
-#if UI_WAKE_LINE
-    {
+    if (WAKE_LINE) {
         /* Idle and nothing else in the bottom zone: name the active wake
          * phrase in one quiet line; no line while the wake word is off. */
         char wl[96];
@@ -863,37 +773,37 @@ static void scene_timer_cb(lv_timer_t *timer)
         if (wake_line) kbx_set_text(s_wake, wl);
         kbx_set_hidden(s_wake, !wake_line);
     }
-#endif
-#if CONFIG_KBX_HOME_SCREEN
-    {
+    if (MAY_RIMS || MAY_HOME) {
         const bool quiet = sc.aura == AURA_INACTIVE && !err && !tr.info && !audio_is_speaking() &&
                            audio_play_agent_idle();
-        if (s_watch) {
+        if (RIMS) {
             /* The rims stay; the room climate fills the bottom one while the
              * box is quiet and gives it to the state pill otherwise. */
-            ui_home_watch_tick(quiet && sc.pill_id == I18N__COUNT && !tr.lock && !tr.volume && !wake_pill &&
-                               !muted, muted, conversation ? i18n_str(I18N_CONVERSATION) : NULL);
-        } else {
+            ui_rim_tick(quiet && sc.pill_id == I18N__COUNT && !tr.lock && !tr.volume && !wake_pill &&
+                        !muted, muted, conversation ? i18n_str(I18N_CONVERSATION) : NULL);
+        } else if (MAY_HOME && s_home) {
             /* Room display while idle; the voice scene owns turns, errors and info.
              * Keep the voice scene while the reply's last audio still plays. */
             ui_home_tick(quiet, muted);
         }
     }
-#endif
 }
 
 /* ---------------------------------------------------------------- build */
 
+/* Offset of a screen row from the centre, for LV_ALIGN_CENTER. */
+static int at_y(int y) { return y - (int)P->h / 2; }
+
 void ui_scene_build(lv_display_t *disp)
 {
-    P = kbx_display_profile();
     s_watch = kbx_design() == KBX_DESIGN_WATCH;
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-    if (s_watch) {
-        s_cur_h = 196;                       /* between the rims, 4 px air */
-        s_max_lines = 5;
-    }
-#endif
+    /* The driver's display is the one source of the panel size. */
+    kbx_panel_t panel = kbx_panel();
+    panel.w = (uint16_t)lv_display_get_horizontal_resolution(disp);
+    panel.h = (uint16_t)lv_display_get_vertical_resolution(disp);
+    kbx_display_profile_init(&panel, s_watch);
+    P = kbx_display_profile();
+    i18n_set_text_step(P->text_step);
     clock_init();
     lv_obj_t *scr = lv_screen_active();
     lv_obj_remove_style_all(scr);
@@ -904,20 +814,18 @@ void ui_scene_build(lv_display_t *disp)
     /* The orb's ring is the scene's only ring (round face: the full display). */
     s_face = P->shape == KBX_SHAPE_ROUND;
     if (aura_orb_create(scr, P) != ESP_OK) ESP_LOGE(TAG, "aura orb init failed");
-#if CONFIG_KBX_HOME_SCREEN
-    /* watch: the rims go over the orb and under every other widget */
-    if (s_watch) ui_home_watch_build(scr);
-#endif
+    /* the rims go over the orb and under every other widget */
+    if (RIMS) ui_rim_build(scr);
 
-    /* top chrome (R-1): time + Wi-Fi above the mark (round face) or on the
-     * top chord; the round watch design shows the time bold at 28 px */
-    const bool bold_time = s_watch && s_face;
+    /* top chrome (R-1): time + Wi-Fi above the mark (round face) or in the top
+     * bar; the round watch design shows the time bold at 28 px */
+    const bool bold_time = s_watch && s_face && P->size > KBX_SIZE_XS;
     s_chrome = kbx_box(scr);
     lv_obj_set_size(s_chrome, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(s_chrome, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(s_chrome, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(s_chrome, 10, 0);
-    lv_obj_align(s_chrome, LV_ALIGN_TOP_MID, 0, P->chrome_cy - (bold_time ? 16 : 10));
+    lv_obj_align(s_chrome, LV_ALIGN_CENTER, 0, at_y(P->chrome_cy));
     s_time = lv_label_create(s_chrome);
     lv_obj_remove_style_all(s_time);
     lv_obj_set_style_text_font(s_time, bold_time ? &lv_font_montserrat_28 : &lv_font_montserrat_16, 0);
@@ -935,67 +843,60 @@ void ui_scene_build(lv_display_t *disp)
     lv_obj_add_flag(s_bat, LV_OBJ_FLAG_HIDDEN);
 
     kbx_pill_create(&s_top, scr);
-    lv_obj_set_height(s_top.obj, 30);
-    lv_obj_set_style_radius(s_top.obj, 15, 0);
-    lv_obj_set_style_pad_hor(s_top.obj, 12, 0);   /* stays inside the ring on the top chord */
-    lv_obj_align(s_top.obj, LV_ALIGN_TOP_MID, 0, P->chrome_cy - 13);
+    lv_obj_set_height(s_top.obj, P->pill_h - 4);
+    lv_obj_set_style_pad_hor(s_top.obj, P->pill_pad * 3 / 4, 0);
+    lv_obj_align(s_top.obj, LV_ALIGN_CENTER, 0, at_y(P->chrome_cy));
     lv_obj_add_flag(s_top.obj, LV_OBJ_FLAG_HIDDEN);
 
-    s_caption = kbx_text_block(scr, I18N_FONT_18, KBX_COL_TEXT_HI, P->caption_w);
-    lv_obj_align(s_caption, LV_ALIGN_TOP_MID, 0, P->caption_y);
-    lv_obj_add_flag(s_caption, LV_OBJ_FLAG_HIDDEN);
-#if CONFIG_KBX_DISPLAY_SHAPE_WIDE
-    s_cur_bub = bubble_create(scr, s_caption, CUR_W);
-    bubble_style(s_cur_bub, s_caption, NET_WS_CAPTION_OUTPUT, 16, CUR_BOTTOM, true);
-#else
-    /* reply overlay: centred on the stage, in front of the dimmed orb */
-    s_reply = kbx_text_block(scr, I18N_FONT_20, KBX_COL_TEXT_HI, P->caption_w);
-    lv_obj_align(s_reply, LV_ALIGN_CENTER, 0, (int)P->stage_cy - (int)P->h / 2 - REPLY_RAISE);
-    lv_obj_add_flag(s_reply, LV_OBJ_FLAG_HIDDEN);
-#endif
+    /* the text in front of the dimmed orb; on the 1-bit panel in a bubble */
+    s_front = kbx_text_block(scr, I18N_FONT_20, KBX_COL_TEXT_HI, P->front_w);
+    lv_obj_align(s_front, LV_ALIGN_CENTER, 0, at_y(P->front_cy));
+    lv_obj_add_flag(s_front, LV_OBJ_FLAG_HIDDEN);
+    if (MONO) {
+        s_bubble = bubble_create(scr, s_front, P->front_w);
+        bubble_style(NET_WS_CAPTION_OUTPUT);
+    }
 
     kbx_pill_create(&s_pill, scr);
-    lv_obj_align(s_pill.obj, LV_ALIGN_TOP_MID, 0, P->pill_cy - 17);
+    lv_obj_align(s_pill.obj, LV_ALIGN_CENTER, 0, at_y(P->pill_cy));
     lv_obj_add_flag(s_pill.obj, LV_OBJ_FLAG_HIDDEN);
 
-    /* on the RLCD watch design the hint sits in the solid bottom rim: paper on ink */
-    s_hint = kbx_text_block(scr, I18N_FONT_16, s_watch && P->shape == KBX_SHAPE_WIDE ? KBX_COL_BG : KBX_COL_TEXT_MID,
-                            P->caption_w);
-    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, P->pill_cy - 20);
+    /* on the 1-bit rim layout the hint sits in the solid bottom rim: paper on ink */
+    s_hint = kbx_text_block(scr, I18N_FONT_16, MONO && RIMS ? KBX_COL_BG : KBX_COL_TEXT_MID,
+                            P->pill_w - (s_face ? P->pill_pad : 0));
+    lv_obj_align(s_hint, LV_ALIGN_CENTER, 0, at_y(P->pill_cy));
     lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
 
-#if UI_WAKE_LINE
-    /* idle wake phrase: one quiet 16 px line, centred on the bottom zone below
-     * the room display (classic) or in the gap between the mark and the
-     * bottom rim (watch) */
-    s_wake = kbx_label(scr, I18N_FONT_16, KBX_COL_TEXT_MID);
-    lv_obj_set_style_max_width(s_wake, P->caption_w, 0);
-    lv_label_set_long_mode(s_wake, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(s_wake, LV_ALIGN_CENTER, 0,
-                 (s_watch && P->shape == KBX_SHAPE_WIDE ? WAKE_LINE_WATCH_CY : (int)P->pill_cy) - (int)P->h / 2);
-    lv_obj_add_flag(s_wake, LV_OBJ_FLAG_HIDDEN);
-#endif
+    if (WAKE_LINE) {
+        /* idle wake phrase: one quiet line in the bottom zone, or between the
+         * mark and the bottom rim */
+        s_wake = kbx_label(scr, I18N_FONT_16, KBX_COL_TEXT_MID);
+        lv_obj_set_style_max_width(s_wake, P->pill_w, 0);
+        lv_label_set_long_mode(s_wake, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(s_wake, LV_ALIGN_CENTER, 0, at_y(P->hint_cy));
+        lv_obj_add_flag(s_wake, LV_OBJ_FLAG_HIDDEN);
+    }
 
     /* R-11 error: one line (20 px), a retry pill (the whole screen is the
      * tap target), and the short reason code in secondary text */
-    s_err_line = kbx_text_block(scr, I18N_FONT_20, KBX_COL_TEXT_HI, P->caption_w + 12);
-    lv_obj_align(s_err_line, LV_ALIGN_TOP_MID, 0, P->caption_y - 6);
+    s_err_line = kbx_text_block(scr, I18N_FONT_20, KBX_COL_TEXT_HI, P->front_w);
+    lv_obj_align(s_err_line, LV_ALIGN_CENTER, 0, at_y(P->front_cy));
     lv_obj_add_flag(s_err_line, LV_OBJ_FLAG_HIDDEN);
-    s_err_btn = kbx_button(scr, KBX_BTN_TINT, 196, NULL, &s_err_btn_lbl);
+    const int err_w = s_face ? P->pill_w - P->pill_pad : P->btn_w;
+    s_err_btn = kbx_button(scr, KBX_BTN_TINT, err_w, NULL, &s_err_btn_lbl);
     lv_obj_remove_flag(s_err_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_width(s_err_btn, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_hor(s_err_btn, 20, 0);
+    lv_obj_set_height(s_err_btn, P->pill_h + 4);
+    lv_obj_set_style_pad_hor(s_err_btn, P->pill_pad, 0);
     lv_obj_set_flex_flow(s_err_btn, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(s_err_btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_width(s_err_btn_lbl, LV_SIZE_CONTENT);
-    /* round face: a 190 px button keeps its corners inside the ring */
-    lv_obj_set_style_max_width(s_err_btn_lbl, s_face ? 150 : 180, 0);
-    lv_obj_align(s_err_btn, LV_ALIGN_TOP_MID, 0, P->pill_cy - 16);
+    lv_obj_set_style_max_width(s_err_btn_lbl, err_w - 2 * P->pill_pad, 0);
+    lv_obj_align(s_err_btn, LV_ALIGN_CENTER, 0, at_y(P->pill_cy));
     lv_obj_add_flag(s_err_btn, LV_OBJ_FLAG_HIDDEN);
 
-#if CONFIG_KBX_HOME_SCREEN
-    if (!s_watch) ui_home_build(scr);
-#endif
+    s_home = MAY_HOME && panel.home && P->shape == KBX_SHAPE_WIDE && !RIMS;
+    if (MAY_HOME && s_home) ui_home_build(scr);
     ui_overlays_build(disp);
     lv_timer_create(scene_timer_cb, SCENE_TICK_MS, NULL);
 }

@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 
 #include "audio.h"
+#include "barge_in.h"
 #include "box_status.h"
 #include "net_ws.h"
 #include "stop_word.h"
@@ -33,7 +34,8 @@ static const char *TAG = "kbx_stop";
 #define STOP_REFRACTORY_US (1500LL * 1000)
 /* Ducking: a frame over the reply's frozen echo-residue floor is most likely a
  * voice in the room; the reply drops 12 dB for DUCK_MS so the word comes
- * through. KBX duck <dB> tunes the margin, 0 turns it off. */
+ * through. Where a free voice interrupts too, barge_in.c does that. KBX duck
+ * <dB> tunes the margin, 0 turns it off. */
 #define DUCK_MS            1300U
 static volatile float s_duck_margin_db = 6.0f;
 
@@ -133,7 +135,7 @@ static void stop_task(void *arg)
         const bool voice_spike = floor_init && margin > 0.0f && db > floor_db + margin;
         if (voice_spike) {
             if (playing) {
-                audio_duck(DUCK_MS);
+                if (!barge_in_hears_voice()) audio_duck(DUCK_MS);
                 s_ducks++;
             }
             s_voice_us = esp_timer_get_time();

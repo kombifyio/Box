@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 #include "i18n_ids.h"
 
 /* UI 2 (UI design §2,
@@ -7,7 +8,8 @@
  *   ui_scene.c     the voice scene: edge ring, Aura Orb with the kombify
  *                  rosette, top chrome, caption, status pill, error line,
  *                  mute chrome and the transient volume/info/lock hints.
- *   ui_overlays.c  full-screen sheets: Quick Settings, pairing (R-8),
+ *   ui_settings.c  the settings list (rows drawn by ui_list.c).
+ *   ui_overlays.c  full-screen sheets: settings, pairing (R-8),
  *                  update (R-10); touch indev; transient notify state.
  * Layout comes from the display profile (display_profile.h). */
 
@@ -22,7 +24,7 @@ void ui_scene_log_status(void);
 /* Start the UI stall watchdog (esp_timer; logs ui_timer_stall). */
 void ui_scene_health_start(void);
 
-/* Build the Quick Settings, pairing and update sheets, register the LVGL
+/* Build the settings, pairing and update sheets, register the LVGL
  * touch indev, and start a 30 ms timer for smooth panel motion. */
 void ui_overlays_build(lv_display_t *disp);
 /* LAN pairing sheet (ui_lan_pair.c): the homelab server's approval code. */
@@ -57,6 +59,12 @@ bool ui_pairing_is_open(void);
 void ui_notify_pairing_close(void);
 void ui_notify_updates(void);
 
+/* The display driver hands over its backlight before the UI is built and gets
+ * the stored brightness in percent back; the settings then offer it. Boards
+ * without a backlight never call it. */
+typedef void (*ui_backlight_fn)(uint8_t percent);
+uint8_t ui_backlight_init(ui_backlight_fn set);
+
 /* Finger-following bottom sheet: touch.c reports progress 0..1000 during the
  * swipe stroke (0=closed, 1000=open); the 30 ms timer positions the panel
  * 1:1 with the finger. drag_end snaps open or closed with animation. */
@@ -72,10 +80,13 @@ int ui_panel_progress(void);
  * stays visible; only touch is dead. */
 void ui_notify_lock_tap(int remaining);
 
-/* true while the Quick Settings panel (or any sheet: pairing, update, Feed
+/* true while the settings sheet (or any sheet: pairing, update, Feed
  * popup) is open. touch.c then pauses its global gestures (LVGL owns the
  * input, so a tap dismisses the Feed popup instead of starting a talk). */
 bool ui_settings_is_open(void);
+/* Whether a flick up that began at y0 closes the open sheet. In a list longer
+ * than the panel only one from the bottom edge does; the others scroll it. */
+bool ui_settings_flick_closes(int y0);
 /* Feed popup (feed_popup.h): a key press dismisses it. Returns true when a
  * popup was open, so the press does nothing else. */
 bool ui_feed_popup_dismiss(void);

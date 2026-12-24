@@ -179,15 +179,22 @@ bool pcm_dsp_process_20ms(pcm_dsp_t *state,
         state->fir_history[state->fir_position] = filtered_input;
 
         if (state->decimation_phase == 0) {
-            int64_t acc = 0;
-            size_t history_index = state->fir_position;
-            for (size_t tap = 0; tap < PCM_DSP_FIR_TAPS; ++tap) {
-                acc += (int32_t)state->fir_history[history_index] * k_fir_q15[tap];
-                history_index = history_index == 0 ? PCM_DSP_FIR_TAPS - 1 : history_index - 1;
+            /* Every reader of the microphone runs this, up to six at a time, so it
+             * goes through the history in two straight runs, oldest first (the
+             * filter is symmetric). 32 bits hold it: the coefficients' magnitudes
+             * sum to 53436. */
+            int32_t acc = 0;
+            const int16_t *older = state->fir_history + state->fir_position + 1U;
+            const size_t run = PCM_DSP_FIR_TAPS - 1U - state->fir_position;
+            for (size_t tap = 0; tap < run; ++tap) {
+                acc += (int32_t)older[tap] * k_fir_q15[tap];
             }
-            const int64_t filtered = acc >= 0
-                                         ? (acc + (1LL << 14)) / (1LL << 15)
-                                         : -((-acc + (1LL << 14)) / (1LL << 15));
+            for (size_t tap = run; tap < PCM_DSP_FIR_TAPS; ++tap) {
+                acc += (int32_t)state->fir_history[tap - run] * k_fir_q15[tap];
+            }
+            const int32_t filtered = acc >= 0
+                                         ? (acc + (1 << 14)) / (1 << 15)
+                                         : -((-acc + (1 << 14)) / (1 << 15));
             const int16_t output = clamp_s16(filtered,
                                              &state->telemetry.output_clip_samples);
             mono[produced++] = output;

@@ -9,8 +9,8 @@
  *                       a wake word switched off turns on with its phrase.
  *                       The pill names the new phrase for 2 s and the idle
  *                       screen keeps naming the active one (ui_scene.c).
- *                       Persisted and synced to the account like the Quick
- *                       Settings row of the touch boards.
+ *                       Persisted and synced to the account like the wake
+ *                       word row of the touch boards.
  *   BOOT hold 800 ms -> account pairing sheet with the QR code (starts
  *                       pairing when unpaired); held again it closes
  * A lone BOOT tap steps the volume once no second press followed within
@@ -103,8 +103,8 @@ static void boot_pairing(void)
     ESP_LOGI(TAG, "boot hold -> pairing sheet (paired=%d)", (int)status.paired);
 }
 
-/* The Quick Settings phrase row of the touch boards (ui_overlays.c
- * on_wake_phrase_clicked): the next phrase, after the last one the first
+/* What the wake word page of the touch boards (ui_settings.c) offers, by key:
+ * the next phrase, after the last one the first
  * again. A wake word switched off (Studio or Cloud) turns on with the phrase
  * it had, so a double-tap always ends on a listening wake word. Both setters
  * return at once; persistence and the model switch run on the detector task.

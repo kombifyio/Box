@@ -52,7 +52,7 @@ image links:
 
 Packed from the `espressif/esp-sr` 2.6.0 component at build time
 (`firmware/tools/pack_srmodels.py`) and embedded in the app image. Only the
-models offered in Quick Settings are packed.
+models offered in the settings are packed.
 
 | Model | Phrase | Training | License | Source |
 | --- | --- | --- | --- | --- |

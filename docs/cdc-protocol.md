@@ -42,9 +42,9 @@ Companion wire format: `KBX <word>\n`.
 | `KBX cloud?` | Pairing/paired state, remaining lifetime, approval URL and public user code; never an access, refresh or device code. |
 | `KBX cloud forget` | Immediately stop local media and remove the persisted Cloud refresh credential. A fresh physical pairing is required to reconnect. |
 | `KBX ui?` | UI diagnostics: `kbx_display: status: chrome=… vu=… dt_ms=… max_dt_ms=… stalls=… anims=… paused=… aura=…`. Stall: `error_code=ui_timer_stall` (tag `kbx_display`). |
-| `KBX wifi <ssid>\|<pass>` | Wi-Fi credentials into NVS (pipe separates SSID/pass; both may contain spaces) |
-| `KBX wifi?` | Log Wi-Fi status (`net_wifi: status: …`) |
-| `KBX wifi clear` | Delete credentials |
+| `KBX wifi <ssid>\|<pass>` | Hands the box a Wi-Fi (pipe separates SSID/pass; both may contain spaces). The box keeps two networks. The new one waits in NVS and is tried at once; it replaces a kept network only after the box has joined it and has an address: the one with the same name (its password changed), else the one that has not worked for longer. If it cannot be joined, the box returns to the network it had, and tries the waiting one again, before the older one, whenever that network stops answering, also after a restart |
+| `KBX wifi?` | Log Wi-Fi status: `net_wifi: networks: kept=<0-2> waiting=<0\|1>`, then `net_wifi: status: connected to <ssid>, IP <ip>`, `status: configured for <ssid>, not connected (attempt <n>)`, `status: no credentials …`, or `status: still on the earlier password of <ssid>, IP <ip>; the new one waits` when a changed password for the same name has not worked yet. Never a password |
+| `KBX wifi clear` | Delete both networks and a waiting one, and stop the radio |
 | `KBX server <url>` / `KBX server?` | speechkit-server base URL into NVS / log status (`net_ws.c`) |
 | `KBX server auto` | Find a homelab speechkit-server on the LAN (`lan_pair.c`): DNS-SD browse of `_speechkit._tcp`, the instance whose TXT `modes` include `voiceagent` (one announcing `pair=1` wins), its `url` into `net`/`sk_url`. A different server clears the old URL and token first. Then, if no token is stored, LAN device pairing as `KBX lan pair`. Logs `lan_pair: discover: <instance> url=<url> pair=<0\|1>`; a TXT with a credential key is ignored. Nothing found: `lan_pair: pairing failed: no_server` and the display says so |
 | `KBX lan pair` | LAN device pairing (SpeechKit `speechkit.pairing.v2`) with the stored LAN server: `POST /v1/pairing/device-requests`, the server's 6-digit code on the display (`lan_pair: code <code> on <url> - approve on the server: speechkit-server pairing approve <code>`), polling until approved, denied or expired (10 min). The approved per-device token (`skd_…`) is stored as the `net`/`sk_token` bearer (never logged), `agent on` is set, `lan_pair: paired with <url>; device token stored`. The shared server bearer is never needed. Failure reasons: `offline`, `no_server`, `unreachable`, `pairing_off`, `not_lan`, `busy`, `denied`, `expired`, `server_error`, `invalid_response`, `store_failed`, `server_changed` (the server was changed or cleared, or Cloud pairing began, while the code was pending; no token is stored) |
@@ -54,7 +54,7 @@ Companion wire format: `KBX <word>\n`.
 | `KBX provider <name>\|clear\|?` | Voice-agent provider for the start frame (empty/clear = server default, recommended) |
 | `KBX net?` / `KBX net clear` | Combined `net_ws` status / clear provisioning |
 | `KBX config?` | Account device settings (`speechkit.box_settings.v1`, `device_config.h`): `kbx_cfg: config: … applied=<rev> local_pending=<0\|1>`, the local desired values as JSON and the reported firmware, wake state and offered phrase ids |
-| `KBX config apply <json>` | Apply a desired-settings document exactly as the account sync does, e.g. `KBX config apply {"schema":"speechkit.box_settings.v1","revision":3,"wake":{"enabled":true,"phrase":"jarvis"}}`. Logs `kbx_cfg: config apply: applied\|current\|stale\|rejected <reason>`. Newer revision wins over a pending local change; an invalid field rejects the whole document. `KBX wake on\|off\|phrase` and the Quick Settings wake controls mark a local change for write-back |
+| `KBX config apply <json>` | Apply a desired-settings document exactly as the account sync does, e.g. `KBX config apply {"schema":"speechkit.box_settings.v1","revision":3,"wake":{"enabled":true,"phrase":"jarvis"}}`. Logs `kbx_cfg: config apply: applied\|current\|stale\|rejected <reason>`. Newer revision wins over a pending local change; an invalid field rejects the whole document. `KBX wake on\|off\|phrase` and the wake controls in the settings mark a local change for write-back |
 | `KBX frontdoor route <utterance>` / `KBX frontdoor mode oneshot\|conversation` | Test console for the server's front-door receipts (`route_switch`, `conversation_mode`): builds the receipt for the running cloud session and feeds it through the socket's own handler (`net_ws_debug_receipt`), so the Companion hand-over and the mode switch can be proven before the SpeechKit release. Does nothing without an active cloud session |
 | `KBX talk` / `KBX talk?` | Toggle the talk phase (same as a tap on the orb) / talk status. Mute is a hold on the display, not this command (see `KBX mute`). |
 | `KBX mute on\|off\|?` | The box-local mute (same state as the hold on the display: red ring, mic silent) for UI captures; it persists like the hold, so end a test with `KBX mute off`. Logs `usb_log: mute: local=<0\|1>`. |
@@ -75,9 +75,9 @@ Companion wire format: `KBX <word>\n`.
 | `KBX bootloader` | Software reboot into the ROM serial download loader (USB PID `1001`) without holding BOOT and without USB persist. PID `0009` (USB-Serial/JTAG) is not the loader. If the box sticks in download mode after a watchdog, clear RTC `0x60008128`. |
 | `KBX remote key <64 hex>` | Store the LAN console key (32 bytes) and start the console on port 8266. USB only; the key is never echoed or logged. |
 | `KBX remote off` / `KBX remote?` | Erase the key and stop the console / report state and request counters. |
-| `KBX aec on` / `off` / `type sr\|vc` / `?` | Echo cancellation against the codec loopback (RLCD 4.2 default on, `sr`); `?` shows mic, loopback and cleaned level of the last second. |
-| `KBX stop?` / `KBX duck <dB>` | Spoken "Stop" while a reply plays: hits and frames / ducking margin over the echo residue (0 = off). |
-| `KBX barge?` / `KBX barge coupling <dB>` | Voice barge-in without an echo canceller (round 1.85C): readiness, ducks, interrupts, refusals and the current coupling / the speaker-to-microphone loss of this box in its room until reboot ([voice-barge-in.md](voice-barge-in.md)). |
+| `KBX aec on` / `off` / `type sr\|vc` / `?` | Echo cancellation against the codec loopback (RLCD 4.2 default on, `sr`); `?` shows mic, loopback and cleaned level of the last second, and since the last look how far the canceller fell behind and its longest block. |
+| `KBX stop?` / `KBX duck <dB>` | Spoken "Stop" while a reply plays: hits and frames / how far a voice must stand over the echo residue for a hit to count (0 = off). |
+| `KBX barge?` / `KBX barge trace <s>` | Voice barge-in: readiness, ducks, silences, interrupts, refusals, the learned echo path and the room level / one line per 20 ms frame with what the detector hears, for 1 to 60 s ([voice-barge-in.md](voice-barge-in.md)). |
 | `KBX tdm?` / `KBX es7210 <reg> [value]` | Per-slot level of the TDM capture / read or write one ES7210 register (bring-up). |
 | `KBX bat?` / `KBX env?` / `KBX env offset <tenths>` | Battery voltage and level / room climate, temperature correction (humidity follows it). |
 | `KBX codec vol <0-100>` | ES8311 DAC volume until reboot (75 = 0 dB). |
@@ -124,6 +124,7 @@ Relevant log tags (companion filter `boxLogRelevant` mirrors only these plus
 | Tag | Module |
 |---|---|
 | `net_wifi` | Wi-Fi status/provisioning (`net_wifi.c`) |
+| `wifi_handover` | a changed Wi-Fi from the account: `Wi-Fi from the account taken`, or `not taken yet` (it is sent again), or `refused: not readable\|for another device\|expired\|not accepted` (`wifi_handover.c`) |
 | `kbx_touch` | Touch events + `touch?` diagnostics (`touch.c`) |
 | `oobe` | reserved in the companion filter — no firmware module (as of c90aa85) |
 | `net_ws` | Standalone voice-agent client: session, talk uplink, downlink (`net_ws.c`) |

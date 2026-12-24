@@ -3,8 +3,9 @@
  *
  * The account keeps the desired assistant settings of a paired box
  * (Companion Studio, Settings > Voice > Box); the box applies them and stays
- * the place where they take effect. Quick Settings and KBX keep working
- * offline: a local change is marked and later written back to the account.
+ * the place where they take effect. The settings on the device and KBX keep
+ * working offline: a local change is marked and later written back to the
+ * account.
  *
  * Document (desired part, the only part the box applies):
  *   {"schema":"speechkit.box_settings.v1","revision":7,
@@ -157,7 +158,7 @@ device_config_outcome_t device_config_apply_json(const char *json, size_t len,
  * when a later field rejected it), 0 otherwise. */
 device_config_outcome_t device_config_apply_json_rev(const char *json, size_t len,
                                                      const char **reason, uint32_t *revision);
-/* Quick Settings or KBX changed a synced setting on the device. */
+/* The settings on the device or KBX changed a synced setting on the device. */
 void device_config_note_local_change(void);
 /* The sync client wrote the local values uploaded under snapshot (taken by
  * device_config_get_state before the body was built); the account is now at

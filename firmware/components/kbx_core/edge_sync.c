@@ -43,6 +43,7 @@
 #include "net_wifi.h"
 #include "net_ws.h"
 #include "secure_zero.h"
+#include "wifi_handover.h"
 
 static const char *TAG = "kbx_sync";
 
@@ -96,7 +97,7 @@ static const char *TAG = "kbx_sync";
 #define RESP_CAP   12288
 /* The check-in body wraps the reported body (which carries the wakeword
  * shortcuts), so it has to hold that body plus its own wrapper. */
-#define REQ_CAP    (DEVICE_CONFIG_REPORTED_CAP + 1024)
+#define REQ_CAP    (DEVICE_CONFIG_REPORTED_CAP + 1024 + WIFI_HANDOVER_MEMBER_CAP)
 #define CLAIMS_CAP 6144
 
 typedef struct {
@@ -115,6 +116,7 @@ typedef struct {
     bool overflow;
     char etag[24];
     int poll_after_s;               /* x-kombify-poll-after header, 0 = absent */
+    bool check_in;                  /* the Gateway asks for a check-in now */
 } resp_ctx_t;
 
 typedef struct {
@@ -412,8 +414,8 @@ static uint32_t report_hash(char *scratch, size_t cap)
     device_config_get_state(&st);
     fw_ota_update_status_t up;
     fw_ota_get_update_status(&up);
-    uint32_t extra[6] = { st.applied_revision, st.local_pending, s_rejected_rev, (uint32_t)up.state,
-                          counter_handled(), s_report_installing };
+    uint32_t extra[7] = { st.applied_revision, st.local_pending, s_rejected_rev, (uint32_t)up.state,
+                          counter_handled(), s_report_installing, wifi_handover_mark() };
     h = fnv(h, extra, sizeof(extra));
     h = fnv(h, up.version, strlen(up.version));
     return h;
@@ -432,6 +434,9 @@ static esp_err_t http_evt(esp_http_client_event_t *e)
     } else if (e->event_id == HTTP_EVENT_ON_HEADER && e->header_key && e->header_value &&
                !strcasecmp(e->header_key, "x-kombify-poll-after")) {
         c->poll_after_s = atoi(e->header_value);
+    } else if (e->event_id == HTTP_EVENT_ON_HEADER && e->header_key &&
+               !strcasecmp(e->header_key, WIFI_HANDOVER_CHECK_IN_HEADER)) {
+        c->check_in = true;
     } else if (e->event_id == HTTP_EVENT_ON_DATA && e->data_len > 0) {
         if (c->len + (size_t)e->data_len < c->cap) {
             memcpy(c->buf + c->len, e->data, (size_t)e->data_len);
@@ -469,6 +474,7 @@ static int gw_call(cycle_t *cy, esp_http_client_method_t method, const char *suf
     cy->ctx.overflow = false;
     cy->ctx.etag[0] = 0;
     cy->ctx.poll_after_s = 0;
+    cy->ctx.check_in = false;
     cy->ctx.buf[0] = 0;
     if (!cy->client) {
         esp_http_client_config_t cfg = {
@@ -677,14 +683,16 @@ static int build_checkin(work_t *w, bool *ok)
     }
     *ok = n > 0;
     if (!n) return 0;
+    char wifi[WIFI_HANDOVER_MEMBER_CAP];
+    wifi_handover_member(wifi, sizeof(wifi));
     return snprintf(w->req, sizeof(w->req),
                     "{\"schema\":\"kombify.edge_device.checkin.v1\",\"kind\":\"kombify-box\",\"board\":\"%s"
                     "\",\"firmware_version\":\"%s\",\"display_name\":\"kombify Box\"%s%s%s,\"reported\":%s,\"sync\":%s,"
-                    "\"firmware_update\":{\"state\":\"%s\"%s%s%s,\"detail\":\"%s\",\"progress_percent\":%u,\"handled_request\":%lu}}",
+                    "\"firmware_update\":{\"state\":\"%s\"%s%s%s,\"detail\":\"%s\",\"progress_percent\":%u,\"handled_request\":%lu}%s}",
                     kbx_board_effective_id(), esp_app_get_description()->version,
                     ip[0] ? ",\"local_ip\":\"" : "", ip, ip[0] ? "\"" : "", w->reported, sync, state,
                     version[0] ? ",\"version\":\"" : "", version, version[0] ? "\"" : "", detail,
-                    up.progress_percent, (unsigned long)counter_handled());
+                    up.progress_percent, (unsigned long)counter_handled(), wifi);
 }
 
 static bool do_checkin(cycle_t *cy, bool *seed)
@@ -723,6 +731,7 @@ static bool do_checkin(cycle_t *cy, bool *seed)
             free(doc);
         }
     }
+    wifi_handover_note(root);
     cJSON_Delete(root);
     return true;
 }
@@ -733,6 +742,7 @@ static bool do_poll(cycle_t *cy, bool *seed, bool *need_checkin)
     if (s_seen_valid) snprintf(rev, sizeof(rev), "%lu", (unsigned long)s_seen_rev);
     int status = gw_call(cy, HTTP_METHOD_GET, "/settings", NULL, rev[0] ? rev : NULL, NULL);
     s_last_poll_us = esp_timer_get_time();
+    if (cy->ctx.check_in) *need_checkin = true;
     if (status == 304) {
         ESP_LOGI(TAG, "sync: settings http=304 (revision %s)", rev);
         device_config_state_t st;
@@ -1310,6 +1320,8 @@ static void tick(void)
     }
     warm_release();
     if (voice_quiet()) firmware_tick(esp_timer_get_time());
+    /* Last: for the try the box leaves its Wi-Fi. */
+    if (voice_quiet()) wifi_handover_apply(s_ctr.id);
 }
 
 static void sync_task(void *arg)

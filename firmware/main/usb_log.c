@@ -1105,10 +1105,11 @@ void usb_log_exec_line(char *line)
         stop_word_log();
     } else if (usb_log_line_command_is(line, "barge?")) {
         barge_in_log();
-    } else if (usb_log_line_command_is(line, "barge coupling")) {
-        /* KBX barge coupling <dB>: speaker -> microphone loss of this box in its
-         * room (docs/voice-barge-in.md, bench calibration; until reboot). */
-        barge_in_set_coupling_db((float)atof(strstr(line, "coupling") + 8));
+    } else if (usb_log_line_command_is(line, "barge trace")) {
+        /* KBX barge trace <s>: the detector's levels, one line per 20 ms of the
+         * reply (docs/voice-barge-in.md, bench check). */
+        const int seconds = atoi(strstr(line, "trace") + 5);
+        barge_in_trace(seconds > 0 && seconds <= 60 ? (uint32_t)seconds : 0U);
     } else if (usb_log_line_command_is(line, "shot")) {
         usb_log_shot_start();
     } else if (usb_log_line_command_is(line, "design")) {

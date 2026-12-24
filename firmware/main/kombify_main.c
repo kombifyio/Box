@@ -136,8 +136,7 @@ void app_main(void)
     }
 #endif
 #if CONFIG_KBX_VOICE_BARGE_IN
-    /* Voice barge-in where there is no echo canceller (the round S3 board):
-     * the reply is ducked first, only a person who keeps speaking over it
+    /* Voice barge-in: the reply is ducked first, only a person who keeps speaking over it
      * interrupts it (docs/voice-barge-in.md). */
     if (barge_in_start() != 0) {
         ESP_LOGW(TAG, "voice barge-in unavailable - tap still stops the reply");

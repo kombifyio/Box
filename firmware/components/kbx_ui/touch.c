@@ -1,8 +1,8 @@
 /*
  * kombify box - CST816S touch controller (shared system I2C).
  *
- * Gestures on the round 360x360 surface: tap = start/stop talk (or interrupt
- * playback), hold = mute latch, top-bezel swipe-down = Quick Settings,
+ * Gestures on the surface: tap = start/stop talk (or interrupt
+ * playback), hold = mute latch, top-bezel swipe-down = settings,
  * v-swipe = volume. Tap does not open a status card.
  * INT-driven with 30 ms motion polling; the CST816S is kept permanently
  * awake via DisAutoSleep (0xFE) because release-based classification needs
@@ -116,12 +116,14 @@ static void IRAM_ATTR touch_isr_cb(esp_lcd_touch_handle_t tp)
 }
 
 /* gesture thresholds */
-#define TP_MOVE_MAX     56      /* px: still counts as a stationary tap/hold */
-#define TP_SWIPE_MIN    80      /* px of vertical travel to count as a swipe */
+/* Finger travel follows the height of the panel. */
+#define TP_PANEL_H      ((int)kbx_display_profile()->h)
+#define TP_MOVE_MAX     (TP_PANEL_H * 7 / 45)   /* px: still counts as a stationary tap/hold */
+#define TP_SWIPE_MIN    (TP_PANEL_H * 2 / 9)    /* px of vertical travel to count as a swipe */
 #define TP_LONG_US      800000  /* press >800 ms stationary = mute latch */
 #define TP_DEBOUNCE_US  250000
 #define TP_VOLUME_STEP  8
-#define TP_SETTINGS_EDGE 48     /* only the top bezel starts settings, never the orb */
+#define TP_SETTINGS_EDGE ((int)kbx_display_profile()->edge_h) /* only the top edge starts settings, never the orb */
 /* Orb hit circle from the display profile (stage centre, touch radius);
  * taps there are talk and never reach LVGL widgets. */
 #define TP_ORB_CX       ((int)kbx_display_profile()->stage_cx)
@@ -129,8 +131,7 @@ static void IRAM_ATTR touch_isr_cb(esp_lcd_touch_handle_t tp)
 #define TP_ORB_R        ((int)kbx_display_profile()->touch_r)
 #define TP_WAKE_BURST   20      /* 10 ms retries after INT until the chip reads */
 #define TP_MULTITAP_GAP_US 700000  /* max pause between unlock taps */
-#define TP_UNLOCK_TAPS  3       /* triple-tap unlocks child lock */
-#define TP_SLIDE_RANGE  315     /* px of finger travel = full panel slide (0..1000) */
+#define TP_SLIDE_RANGE  (TP_PANEL_H * 7 / 8)    /* px of finger travel = full panel slide (0..1000) */
 
 #define TP_PANEL_LATCH  500     /* drag progress (0..1000) at which the panel
                                  * LATCHES open on release — even if the finger
@@ -296,22 +297,22 @@ static void touch_task(void *arg)
                     }
                     unlock_taps++;
                     last_tap_us = now;
-                    if (unlock_taps >= TP_UNLOCK_TAPS) {
+                    if (unlock_taps >= TOUCH_UNLOCK_TAPS) {
                         unlock_taps = 0;
                         s_locked = false;
                         ui_notify_lock_tap(0);   /* brief "unlocked" */
-                        ESP_LOGI(TAG, "child lock unlocked (%dx tap)", TP_UNLOCK_TAPS);
+                        ESP_LOGI(TAG, "child lock unlocked (%dx tap)", TOUCH_UNLOCK_TAPS);
                     } else {
-                        ui_notify_lock_tap(TP_UNLOCK_TAPS - unlock_taps); /* "N left" */
+                        ui_notify_lock_tap(TOUCH_UNLOCK_TAPS - unlock_taps); /* "N left" */
                     }
                 } else {
                     unlock_taps = 0;   /* non-tap breaks the sequence */
                 }
-            } else if (ui_settings_is_open() && vswipe && dy < 0 &&
+            } else if (ui_settings_is_open() && vswipe && dy < 0 && ui_settings_flick_closes(y0) &&
                        now - last_action_us > TP_DEBOUNCE_US) {
-                /* Panel open + fast flick up from the content (y0>=90, no
-                 * drag) -> close (animated). Opening is the finger-following
-                 * drag from the top edge/handle zone. */
+                /* Sheet open + flick up -> close (animated); a long list keeps
+                 * the strokes that scroll it. Opening is the finger-following
+                 * drag from the top edge. */
                 last_action_us = now;
                 ui_notify_settings(false);
                 ESP_LOGI(TAG, "flick up -> settings close");

@@ -23,6 +23,8 @@ void touch_log_status(void);
 // diagnostics ("KBX i2cscan"); NULL until touch_init has run.
 i2c_master_bus_handle_t touch_i2c_bus(void);
 
+#define TOUCH_UNLOCK_TAPS 3   // quick taps that end the child lock
+
 // Child lock / touch lock: when set, the touch task ignores all gestures
 // EXCEPT the triple-tap that unlocks again. Voice/host stay untouched.
 // touch_set_locked is called from the settings panel (LVGL context, just a

@@ -70,9 +70,10 @@ unsigned c6_voice_stage(void);
  * only, while idle upkeep holds the account token. extra: complete header
  * lines ending in CRLF or NULL. Returns the HTTP status or 0; *resp is the
  * body (NUL terminated, valid until the next call) and *etag the response
- * ETag or "", *poll_after the x-kombify-poll-after seconds (0 when absent). */
+ * ETag or "", *poll_after the x-kombify-poll-after seconds (0 when absent),
+ * *check_in whether the Gateway asks for a check-in now. */
 int c6_voice_gateway_call(const char *method, const char *url, const char *extra, const char *body,
-                          const char **resp, const char **etag, int *poll_after);
+                          const char **resp, const char **etag, int *poll_after, bool *check_in);
 /* The response buffer as scratch space between Gateway calls. */
 char *c6_voice_scratch(size_t *capacity);
 

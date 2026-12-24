@@ -1,63 +1,100 @@
 /*
- * kombify box - display profile.
+ * kombify box - display profile: the layout of the running panel.
  *
- * Every screen is described by one profile: shape, size class, safe inset
- * and the zone layout (stage = orb, chrome = top row, caption, status
- * pill). UI code reads positions from here and never from board pixels,
- * so a square or wide panel only adds a profile (and, where the layout family
- * differs, a branch on `shape`) instead of new hard-coded offsets.
+ * A board only describes its panel (kbx_panel_t: size, round or not, 1-bit,
+ * touch). Everything a screen needs to place itself is computed from that
+ * once at start (display_profile.c) and read from here; no screen code holds
+ * a pixel position of a concrete board. Two looks cover every panel:
  *
- * Header is plain C (no LVGL, no ESP-IDF) so touch.c and host tools can use
- * it; the baked rosette for `stage_d` is resolved in aura_orb.c.
+ *   round   the orb's ring is the edge of the face, all content sits inside
+ *           it and every row is as wide as the face at its height
+ *   rect    the orb sits between a top and a bottom rim; TALL (portrait and
+ *           square) and WIDE differ only in how sheets and the room display
+ *           use the width
+ *
+ * Sizes that a finger or an eye needs (pill, button, text step, gaps) follow
+ * the size class of the short edge instead of scaling with the panel, so a
+ * small panel shows less and never shows it smaller than readable.
+ *
+ * Plain C without LVGL or ESP-IDF: the S3 boxes, the C6 box and the host
+ * preview (tests/ui_preview) share this one computation.
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef enum { KBX_SHAPE_ROUND, KBX_SHAPE_SQUARE, KBX_SHAPE_WIDE } kbx_shape_t;
-/* by short edge: S <= 360, M <= 480, L > 480 */
-typedef enum { KBX_SIZE_S, KBX_SIZE_M, KBX_SIZE_L } kbx_size_class_t;
+typedef enum { KBX_SHAPE_ROUND, KBX_SHAPE_TALL, KBX_SHAPE_WIDE } kbx_shape_t;
+/* by short edge: XS <= 280, S <= 360, M <= 480, L above */
+typedef enum { KBX_SIZE_XS, KBX_SIZE_S, KBX_SIZE_M, KBX_SIZE_L } kbx_size_class_t;
 
 typedef struct {
-    const char *id;
-    uint16_t w, h;              /* panel pixels after rotation */
-    kbx_shape_t shape;          /* round => content inside the inscribed circle */
-    kbx_size_class_t size;
-    uint8_t safe_inset;         /* bezel/corner inset px */
+    uint16_t w, h;              /* pixels after rotation, short edge >= 240 */
+    bool round;
+    bool mono;                  /* 1-bit reflective: ink on paper, no fades */
+    bool touch;
+    bool home;                  /* shows the room display while idle        */
+} kbx_panel_t;
 
-    /* Zones, screen px. Reference frame for every value: the mockup frames
-     * of the same profile (the UI mockups). */
-    uint16_t ring_d;            /* progress ring of the pairing and update
-                                 * sheets; 0 = none. The voice scene draws no
-                                 * ring of its own: the orb's ring is its one */
-    uint8_t ring_w;             /* sheet progress ring stroke */
-    uint16_t stage_cx, stage_cy;/* orb centre */
-    uint16_t stage_d;           /* orb diameter (layers are baked for it) */
-    uint16_t mark_d;            /* kombify mark inside the orb; 0 = 0.58 of
-                                 * stage_d (aura_orb.c MARK_SCALE) */
-    uint16_t chrome_cy;         /* centre line of the top chrome */
-    uint16_t caption_y;         /* top of the caption block (max 2 lines) */
-    uint16_t caption_w;         /* caption width inside the safe area */
-    uint16_t pill_cy;           /* centre of the bottom status pill */
-    uint16_t touch_r;           /* orb hit radius for LVGL routing */
+typedef struct {
+    char id[24];                /* "round-360x360-watch", for the log       */
+    uint16_t w, h;
+    kbx_shape_t shape;
+    kbx_size_class_t size;
+    bool mono, touch;
+    bool rims;                  /* rect panel in the rim layout             */
+
+    /* Controls, by size class. */
+    uint8_t margin;             /* side margin and gutter                   */
+    uint8_t gap;                /* between the rows of a sheet              */
+    uint8_t pill_h, pill_pad;
+    uint8_t btn_h;              /* also the smallest touch target           */
+    int8_t text_step;           /* shift on the 14/16/18/20 px text ramp    */
+
+    /* Voice scene, screen px. */
+    uint16_t face_r;            /* free circle inside the orb's ring; 0 = rect */
+    uint16_t rim_h;             /* top and bottom rim; 0 = none             */
+    uint16_t stage_cx, stage_cy;/* orb centre                               */
+    uint16_t stage_d;           /* orb diameter (layers are baked for it)   */
+    uint16_t mark_d;            /* kombify mark inside the orb              */
+    uint16_t touch_r;           /* orb hit radius                           */
+    uint16_t edge_h;            /* a pull from this top strip opens settings */
+    uint16_t chrome_cy;         /* centre line of the time and the top chip */
+    uint16_t pill_cy, pill_w;   /* status pill: centre line, widest outer   */
+    uint16_t hint_cy;           /* idle wake phrase of boards without touch */
+    /* The one text in front of the orb: reply, info line or error. */
+    uint16_t front_cy, front_w, front_h;
+
+    /* Sheets (settings, pairing, update, feed). */
+    uint16_t ring_d;            /* progress ring at the edge; 0 = none      */
+    uint8_t ring_w;
+    uint16_t sheet_w;           /* widest text row                          */
+    uint16_t list_w;            /* rows of the settings                     */
+    uint16_t btn_w;
+    uint16_t qr_d;              /* QR code with its quiet zone              */
+    uint16_t code_w;            /* text column of the QR sheet              */
+    bool sheet_split;           /* QR beside the text instead of above it   */
+    bool compact;               /* too low for the badge above a sheet's words;
+                                 * a QR above its text leaves only the code */
 } kbx_display_profile_t;
 
-/* Profile of the board this image is built for. */
+/* Computes the profile of `panel` for the running design. Called once, before
+ * the first widget. */
+void kbx_display_profile_init(const kbx_panel_t *panel, bool watch);
+
+/* The running profile (all zero before the init call). */
 const kbx_display_profile_t *kbx_display_profile(void);
 
-/* Scale a coordinate from the profile's 360 px design grid. For round-360 it
- * is the identity; secondary sheets (pairing, update) are laid out on that
- * grid and keep their proportions on larger panels of the same family. */
-static inline int kbx_dp(int v)
-{
-    const kbx_display_profile_t *p = kbx_display_profile();
-    int edge = p->w < p->h ? p->w : p->h;
-    return (v * edge + 180) / 360;
-}
+/* Half the width of a circle of radius r at distance dy from its centre; 0
+ * outside. A row on a round face may be twice this wide. */
+int kbx_half_chord(int r, int dy);
+
+/* The panel of this image; w and h come from the display driver. */
+kbx_panel_t kbx_panel(void);
 
 #ifdef __cplusplus
 }

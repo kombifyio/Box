@@ -126,6 +126,19 @@ void audio_observer_destroy_16k(audio_observer_t *observer);
 void audio_observer_reset_16k(audio_observer_t *observer);
 esp_err_t audio_observer_read_16k(audio_observer_t *observer, audio_observer_frame_t *frame);
 const char *audio_observer_loss_reason(const audio_observer_t *observer);
+/* The same reader for the task that takes the reply out of the microphone
+ * (barge_in.c): the frame is the microphone as it was set, and echo what the
+ * speaker played in the same 20 ms. The microphones run at a lower preamplifier
+ * setting while the reply plays; every other reader gets the normal level. */
+typedef struct {
+    int16_t played[AUDIO_CAPTURE_16K_FRAME_SAMPLES];
+    bool known;         /* false: what was played is not known (all zero here) */
+    bool late;          /* ... because the frame was read too late (over 300 ms) */
+    bool jump;          /* played does not continue the last frame */
+    uint32_t lift_q8;   /* gain that brings the frame to the normal level */
+} audio_observer_echo_t;
+esp_err_t audio_observer_read_echo_16k(audio_observer_t *observer, audio_observer_frame_t *frame,
+                                       audio_observer_echo_t *echo);
 /* Recheck immediately before accepting a detection, after inference. */
 bool audio_observer_epoch_current(uint32_t epoch);
 /* Software gain of this observer's DSP (Q8, 0 = the uplink default 14x);
@@ -149,8 +162,11 @@ bool audio_aec_active(void);
 void audio_aec_set_enabled(bool on);
 void audio_aec_log(void);
 
-/* Play the agent's reply 12 dB lower for ms (voice heard during a reply). */
+/* Play the agent's reply 12 dB lower for ms (voice heard during a reply); 0
+ * brings it back, also from audio_hush. */
 void audio_duck(uint32_t ms);
+/* Let the agent's reply run on in silence for ms. */
+void audio_hush(uint32_t ms);
 
 #ifdef __cplusplus
 }

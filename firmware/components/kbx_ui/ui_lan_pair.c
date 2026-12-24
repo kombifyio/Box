@@ -1,9 +1,8 @@
 /*
  * kombify box - LAN pairing sheet: shows the 6-digit code the homelab
  * speechkit-server asks the operator to approve (lan_pair.h), then the
- * result. Same full-screen sheet primitives as the Cloud pairing sheet, so
- * the round 1.85C and the 1-bit RLCD 4.2 both render it from the display
- * profile. LVGL context only (own timer).
+ * result. Same sheet and column as the Cloud pairing sheet, so every panel
+ * renders it from the display profile. LVGL context only (own timer).
  */
 #include <stdio.h>
 #include <string.h>
@@ -78,7 +77,7 @@ static void render(const lan_pair_status_t *st)
     /* The server host under a code; a failure's reason code is not shown (one
      * sentence in the hint says what happened, `KBX lan?` and the log carry the code). */
     if (code) kbx_set_text(s_detail, st->server);
-    else kbx_set_text(s_detail, "");
+    kbx_set_hidden(s_detail, !code);
 }
 
 static void lan_timer_cb(lv_timer_t *t)
@@ -116,30 +115,29 @@ void ui_lan_pair_build(lv_obj_t *scr)
 {
     s_sheet = kbx_sheet(scr);
 
-    s_title = kbx_text_block(s_sheet, I18N_FONT_18, KBX_COL_TEXT_HI, kbx_dp(240));
-    lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, kbx_dp(70));
+    const kbx_display_profile_t *p = kbx_display_profile();
+    lv_obj_t *col = kbx_column(s_sheet, LV_PCT(100));
+    lv_obj_set_style_pad_row(col, 2 * p->gap, 0);
 
-    s_code = kbx_label(s_sheet, I18N_FONT_20, KBX_COL_TEXT_HI);
-    lv_obj_set_style_text_font(s_code, &kbx_num_56, 0);
+    s_title = kbx_text_block(col, I18N_FONT_18, KBX_COL_TEXT_HI, p->sheet_w);
+
+    s_code = kbx_label(col, I18N_FONT_20, KBX_COL_TEXT_HI);
+    lv_obj_set_style_text_font(s_code, p->size > KBX_SIZE_XS ? &kbx_num_56 : &lv_font_montserrat_28, 0);
     lv_obj_set_style_base_dir(s_code, LV_BASE_DIR_LTR, 0);
-    lv_obj_align(s_code, LV_ALIGN_TOP_MID, 0, kbx_dp(132));
 
-    s_hint = kbx_text_block(s_sheet, I18N_FONT_16, KBX_COL_TEXT_MID, kbx_dp(240));
-    lv_obj_align(s_hint, LV_ALIGN_TOP_MID, 0, kbx_dp(150));
+    s_hint = kbx_text_block(col, I18N_FONT_16, KBX_COL_TEXT_MID, p->sheet_w);
 
-    s_server = kbx_label(s_sheet, I18N_FONT_16, KBX_COL_TEXT_MID);
+    s_server = kbx_label(col, I18N_FONT_16, KBX_COL_TEXT_MID);
     lv_obj_set_style_text_font(s_server, &lv_font_montserrat_16, 0);
     lv_obj_set_style_base_dir(s_server, LV_BASE_DIR_LTR, 0);
-    lv_obj_set_width(s_server, kbx_dp(240));
+    lv_obj_set_width(s_server, p->sheet_w);
     lv_label_set_long_mode(s_server, LV_LABEL_LONG_DOT);
-    lv_obj_align(s_server, LV_ALIGN_TOP_MID, 0, kbx_dp(220));
 
-    s_detail = kbx_label(s_sheet, I18N_FONT_14, KBX_COL_TEXT_LO);
+    s_detail = kbx_label(col, I18N_FONT_14, KBX_COL_TEXT_LO);
     lv_obj_set_style_text_font(s_detail, &lv_font_montserrat_14, 0);
     lv_obj_set_style_base_dir(s_detail, LV_BASE_DIR_LTR, 0);
-    lv_obj_set_width(s_detail, kbx_dp(220));
+    lv_obj_set_width(s_detail, p->sheet_w);
     lv_label_set_long_mode(s_detail, LV_LABEL_LONG_DOT);
-    lv_obj_align(s_detail, LV_ALIGN_TOP_MID, 0, kbx_dp(250));
 
     kbx_set_hidden(s_sheet, true);
     lv_timer_create(lan_timer_cb, 200, NULL);

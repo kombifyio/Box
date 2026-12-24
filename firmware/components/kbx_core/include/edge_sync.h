@@ -20,8 +20,8 @@
  * most every 30 s) and every 5 min; settings poll about every 60 s. Sync is
  * off while a voice conversation, a TLS handshake of the voice path or any
  * firmware transfer runs, so it never competes with voice for heap or TLS.
- * Account documents apply through device_config; local changes (Quick
- * Settings, KBX, debounced volume) are written back with If-Match.
+ * Account documents apply through device_config; local changes (settings on
+ * the device, KBX, debounced volume) are written back with If-Match.
  *
  * Feed popups: every cycle that checks in or polls also reads the newest
  * unread Feed items of the paired account on the same connection (unless the

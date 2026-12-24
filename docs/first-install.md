@@ -89,6 +89,26 @@ unencrypted until the record is erased, as the stored Wi-Fi does afterwards.
 Over USB the running board also answers on its console, so an installer can show
 progress and correct a mistyped password: `KBX hw?`, `KBX wifi?`,
 `KBX wifi <ssid>|<password>`, `KBX cloud?` and `KBX cloud enroll <ticket>`.
+`KBX wifi?` says `connected to <name>` only when the password given last works.
+
+## Two networks
+
+The board keeps two Wi-Fi networks and one that waits. It starts with the one
+that worked last and goes to the other after two failed tries, so a board that
+moves between two places, or whose Wi-Fi disappears, comes back by itself. A
+network from `KBX wifi` replaces a kept one only after the board has joined it.
+A new password can therefore be handed over before the router changes: the board
+stays on the old one and moves over once the old one stops working. An image
+from before the second network reads the one that worked last, and an update
+keeps the network a board has.
+
+A linked board also takes a new Wi-Fi from its owner without a cable. The board
+makes its own key pair and reports the public key at its check-in. The owner types
+the new Wi-Fi in kombify Cloud, the browser seals it to that key, and the board
+receives the sealed text in the answer to a check-in while the old Wi-Fi still
+works. It then waits like a network from `KBX wifi`. The board reports only
+`waiting`, `joined` or `failed`. Its log never contains the password, and the name
+only in the answer to `KBX wifi?` (`firmware/components/kbx_core/wifi_handover.c`).
 
 ## Boards that already run
 

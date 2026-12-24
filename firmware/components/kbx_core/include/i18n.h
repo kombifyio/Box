@@ -44,8 +44,9 @@ typedef enum {
     I18N_LOCALE_HI,        /* requested only; rendered as English */
 } i18n_locale_t;
 
-/* UI 2 type ramp (S size class): 14 small, 16 body and pills, 18 captions
- * and titles, 20 the error line. */
+/* UI 2 type ramp: 14 small, 16 body and pills, 18 captions and titles, 20 the
+ * error line. These are the sizes of the S size class; i18n_set_text_step moves
+ * the whole ramp on smaller and larger panels. */
 typedef enum {
     I18N_FONT_14 = 0,
     I18N_FONT_16,
@@ -72,6 +73,15 @@ const char *i18n_str(i18n_id_t id);
 /* Font that has the glyphs of the effective locale (falls back to Montserrat
  * for digits, ASCII and the LV_SYMBOL icons). */
 const lv_font_t *i18n_font(i18n_font_size_t size);
+
+/* A language's own name, and the face that has its glyphs, for the choice of a
+ * language in any locale. */
+const char *i18n_language_name(i18n_locale_t locale);
+const lv_font_t *i18n_locale_font(i18n_locale_t locale, i18n_font_size_t size);
+
+/* Moves the ramp by whole steps (14, 16, 18, 20, Latin also 28), clamped at its
+ * ends. Set once from the display profile, before the first label. */
+void i18n_set_text_step(int step);
 
 /* Bumps whenever the effective locale changes; UI timers compare it to their
  * last value and restyle their labels (LVGL context only). */

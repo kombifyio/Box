@@ -33,6 +33,14 @@ static const char *TAG = "kbx_display";
 #define LCD_OPCODE_READ_CMD (0x0BULL)
 static lv_display_t *s_disp;
 
+static uint32_t backlight_duty(uint8_t percent) { return 1023U * percent / 100U; }
+
+static void backlight_set(uint8_t percent)
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, backlight_duty(percent));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
 static void backlight_init(uint8_t percent)
 {
     ledc_timer_config_t t = {
@@ -48,7 +56,7 @@ static void backlight_init(uint8_t percent)
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .channel = LEDC_CHANNEL_0,
         .timer_sel = LEDC_TIMER_0,
-        .duty = (1023 * percent) / 100,
+        .duty = backlight_duty(percent),
         .hpoint = 0,
     };
     ledc_channel_config(&c);
@@ -177,7 +185,7 @@ esp_err_t display_init(void)
     KBX_CHECK(esp_lcd_panel_init(panel));
     KBX_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
-    backlight_init(85);
+    backlight_init(ui_backlight_init(backlight_set));
 
     /* LVGL: a 5 ms tick keeps the CPU permanently awake. 16 ms is enough
      * for status UI + aura; audio runs independently on I2S/UAC. */

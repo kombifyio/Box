@@ -1,118 +1,171 @@
-# Voice barge-in on a board without an echo canceller
+# Voice barge-in on the S3 boards
 
-The round S3 box (Waveshare ESP32-S3-Touch-LCD-1.85C, `KBX_BOARD_WAVESHARE_185C`)
-has no speaker loopback, so `audio_aec_active()` is false there. Until this
-feature the only way to stop a reply on that board was a tap: the wake word
-may not observe while a reply plays (`wakeword.c` `may_observe`) and the spoken
-"Stop" (`stop_word.c`) needs the canceller.
+A person interrupts a reply by speaking, on the round box (Waveshare
+ESP32-S3-Touch-LCD-1.85C) and on the RLCD 4.2. While a reply plays, no microphone
+sound goes to the server: what is left of a loud reply in it would be heard there as a
+question, and the box would answer itself. `components/kbx_wake/barge_in.c` listens on
+the box instead. It stops local playback at once and hands
+the person's speech to the open session via in-session `{"type":"cancel"}`
+(`net_ws_barge_in_cancel`, falling back to `net_ws_talk_start_for_wakeword` if the
+socket is not open). Nothing on the device refuses or ends a turn.
 
-`components/kbx_wake/barge_in.c` now barges in by voice on that board without a
-canceller. It stops local playback immediately and hands the person's speech to
-the open session via fast in-session `{"type":"cancel"}`
-(`net_ws_barge_in_cancel`, falling back to `net_ws_talk_start_for_wakeword` if
-the socket is not open); nothing on the device refuses or ends a turn.
+The RLCD 4.2 also has a speaker loopback and an echo canceller (`aec_stage.c`). There
+the wake word (`wakeword.c`) and the spoken "Stop" (`stop_word.c`) keep listening
+through the reply. The round box has neither while a reply plays.
+
+**On a loud RLCD 4.2 only "Stop", the wake word or a tap interrupts.** A free voice does so
+only once the filter has proven, on the reply that plays, that it takes the reply out: what
+it leaves must stand no more than `8 dB` over what was played
+(`KBX_BARGE_LEAK_PROVEN_DB`). Before that, in the first seconds after a restart, and
+whenever the speaker distorts too much for the filter, the detector only learns and never
+touches the reply. `KBX barge?` says which of the two holds (`voice=yes` or `voice=no`).
+The round box has no other way to be stopped by voice, so its detector always acts.
+
+On both boards a proven filter decides without a quieter reply ("How it decides"). In
+recordings of two answers on the RLCD 4.2 at volume 100 without a voice the reply fell
+silent 5 times in 56 s, never with an interruption; a recorded "Stop" and "Hey Kubi" ended
+the reply 0.15 s after they began. One loud word is enough there, so a loud cough can end a
+reply too. The round box asks for more.
+
+The speaker sits a few centimetres from the microphones. In them the reply is up
+to 25 dB louder than its own samples and louder than a person in front of the box,
+so no level threshold can tell the two apart. The box therefore takes the reply out
+of the microphone first and judges only what is left.
+
+## Taking the reply out
+
+- **What was played** (`audio.c`, `speaker_played_isr`). Each I2S buffer is copied
+  as it leaves for the speaker, after volume and duck. Speaker and microphone run on
+  one clock, so the distance between a microphone frame and the frame played at that
+  moment is constant for the whole run. It is read off the two I2S interrupts;
+  `KBX barge?` shows `known=1` once it holds. `audio_observer_read_echo_16k()`
+  returns both sides of the same 20 ms.
+- **A microphone that stays linear** (`mic_near_speaker`). While a reply plays, the
+  microphone preamplifier runs at 12 dB instead of 37.5 dB (RLCD 4.2: 30 dB). At the
+  normal setting the speaker overdrives it, and what is cut off there no filter brings
+  back. Every other reader (uplink, USB microphone, wake word) gets the samples back at
+  their normal level.
+- **With the echo canceller** (`broker_aec_block`). The canceller gets the microphone at
+  the low setting and the loopback lowered by as much, so the path it has learned stays
+  the same; its result is lifted afterwards. The detector does not use that result and
+  does not wait for it: it needs the microphone within 300 ms, while the playback copy is
+  still there, and reads it directly, as on the round box. Canceller and detector run on
+  core 0; the wake word and "Stop" fill core 1.
+- **The filter** (`echo_filter.h`). A normalised LMS filter with 96 taps at 16 kHz
+  (6 ms) learns the path from the reply itself, in the first seconds after a restart,
+  and keeps it from one reply to the next. On recordings of the round box at full
+  volume it removes 24 dB in the median. While a voice is heard it does not learn.
 
 ## How it decides
 
-The reply is the only echo reference the board has. The codec reports the peak
-it played (`audio_speaker_level()`, 0..100 = peak/32768 * 100), so that value is
-the level of the echo at the microphone minus the speaker-to-microphone loss of
-this box in its room (`coupling`). Anything the microphone picks up well above
-that expectation is a person. Two stages, because one energy threshold cannot
-tell self-echo from a voice when the speaker sits closer to the microphone than
-the person does:
+What the filter leaves still rises and falls with the reply. `barge_in.h` learns how
+far that rest stands over what was played (`leak`) and adds up, frame by frame, how
+far the rest stands above it. A loud syllable of the reply hides a voice for a moment
+and costs little; a pause shows it and counts much.
+
+**Once the filter has proven itself** (`leak` up to `8 dB`, after the first seconds of the
+first reply) the reply is never made quieter, only silent for a moment. At volume 100 loud
+vowels and hard changes of sound still stand out every few seconds, and a dip took up to
+`1.3 s` each time. In the silence nothing of the reply is left, so a voice that is still
+there interrupts it; without one the reply goes on after about `0.2 s`. The two boards ask
+for different things (`kbx_barge_rule_t`):
+
+| | Round box | RLCD 4.2 |
+| --- | --- | --- |
+| counted from, over what the filter leaves | `3 dB`, taking at least `-8 dB` as left | `6 dB`, taking at least `0 dB` as left |
+| a frame against a voice, while the reply is heard | up to `2 dB` | up to `6 dB` |
+| evidence that silences the reply | `36 dB` | `24 dB` |
+| the voice must go on in the silence for | `240 ms` | `100 ms` |
+| evidence that interrupts | `40 dB` in all | `40 dB` in all |
+
+A voice is the only way to stop the round box by speaking, so it listens for quieter ones
+and lets no sound of up to `0.2 s` through. Two more rules keep its silences rare: a frame in which
+the reply jumps up by more than `8 dB` does not speak for a voice (the speaker distorts
+hard onsets), and after a silence in which no voice was heard the detector expects more of
+the reply for a moment.
+
+**Before that**, or when the box was moved and the filter has to learn again, the round box
+goes through three stages. The RLCD 4.2 only learns then.
 
 | Stage | Trigger | Effect |
 | --- | --- | --- |
-| duck | `5` frames (`100 ms`, up to `2` consonant/plosive dip frames tolerated) at least `6 dB` over the expected echo | the reply drops `12 dB` for `1300 ms` (`audio_duck`) |
-| interrupt | `6` more such frames (`120 ms`, dip-tolerant) over the ducked reply **and** a microphone that did not fall with the duck | playback stops, in-session cancel starts the new turn, the `1.2 s` pre-roll of what the person already said goes with it |
+| duck | `13 dB` of evidence, at most `12 dB` per 20 ms frame, each frame counted from `4 dB` over the expected rest | the reply drops `12 dB` (`audio_duck`), back after `800 ms` when nothing more speaks for a voice, after `1300 ms` at the latest |
+| silence | `8 dB` over the ducked reply, from a rest that did **not** fall with the duck | the reply runs on in silence (`audio_hush`) until the decision; it can be heard again as soon as nothing speaks for a voice any more |
+| interrupt | `28 dB` in all, not before `260 ms` after the duck and `100 ms` after the silence, **and** a voice that is still heard while the reply is silent; or `44 dB` after `340 ms`, when the voice draws breath just then | playback stops, the in-session cancel starts the new turn, and the last `1.2 s` go with it |
 
-The duck is what makes this safe, and the second half of the trigger is what
-makes the duck safe: the reply's own echo falls the whole `12 dB` with the
-playback it comes from, so a microphone that fell with it was echo, whatever the
-`coupling` constant says. A voice in the room keeps its level and passes. That
-keeps a wrong constant (or a different room, speaker or volume) from turning the
-box's own answer into a trigger: the first stage may then duck, but the second
-never interrupts. A person who speaks and stops is therefore only a short dip,
-not a lost answer.
+Two things protect the answer. The box's own echo keeps its distance to what was
+played, whatever that distance is, so it falls with the duck: only a sound that gains
+at least `6 dB` on the playback silences the reply. And in the silence there is no echo
+left to mistake for a voice. The silence also makes the interruption quick: a loud
+vowel of the reply hides a voice even `12 dB` lower and used to take back what the
+voice had already shown. It comes only once the reply has started playing, so a noise
+in the room never costs its first words. (A voice
+that began in a quiet moment of the reply seems to stand far over it; the first loud
+ducked frame corrects that distance, down to `KBX_BARGE_GAP_SURE_DB`.) When the
+path changes (the box is moved, a hand lies on it) the reply may dip once or twice
+until the detector has learned the new distance, but it is not interrupted.
 
-The hand-over keeps the microphone: the reply is cancelled first, and while the
-transport tears down (up to `2 s`) the detector keeps reading the observer into
-the pre-roll, so the words spoken during that window still travel with the new
-turn.
+The new turn starts with the filtered sound, so the server hears the person and not
+the reply. While the transport is busy the detector keeps reading, so words spoken in
+that time travel with the turn too.
 
 Guardrails in `components/kbx_wake/include/barge_in.h`:
 
-- `KBX_BARGE_SETTLE_US` (`300 ms`): nothing is decided right after a reply
-  starts, because the played level lags the first echo.
-- `KBX_BARGE_FLOOR_DBFS` (`-55 dBFS` at 1x unboosted observer gain): a quiet
-  room is not a voice, also in a pause between sentences.
-- `KBX_BARGE_ROOM_MARGIN_DB` (`8 dB`): a voice stands over the room itself. The
-  detector already listens between the question and the first word of the reply,
-  where no playback explains what the microphone hears; it learns the room's
-  level there, so a fan or a server next to the box does not interrupt every
-  reply before it starts. `KBX barge?` shows the learned level as `room=`.
-- `KBX_BARGE_CLIP_DBFS` (`-1 dBFS`): the box's own speaker at full volume
-  overdrives the microphone beside it. Such a frame shows neither a level nor a
-  fall with the duck, so it is no sign of a person; a tap still stops the reply.
-- `KBX_BARGE_DUCK_LAG_US` (`240 ms`): the dip reaches the microphone only once
-  the speaker and I2S buffers have played out. The confirmation counts from
-  there; before that every frame is still the reply at full level.
+- `KBX_BARGE_SETTLE_US` (`300 ms`): nothing is decided right after a reply starts.
+- `KBX_BARGE_FLOOR_DBFS` (`-55 dBFS` at the normal microphone level) and
+  `KBX_BARGE_ROOM_MARGIN_DB` (`12 dB` over the room): a quiet pause or a fan is not a
+  voice. The room is learned between the question and the first word of the reply and in
+  the pauses of the reply, never from a microphone that is off (the box closes it for
+  its own chime); a reply that starts without that gap is judged by the room before.
+- A reply that runs dry between two sentences switches the microphone back to its normal
+  level for that moment. A voice that is being confirmed goes on counting through it, and
+  a person who already speaks is never taken for the room.
+- `KBX_BARGE_WAIT_HOLD_US` (`700 ms`): while the reply is still on its way, only a
+  person who goes on talking starts the turn over; a short sound in the room does not.
+- A frame with an overdriven microphone, or without a known reference, says nothing.
+  Nor does a loud word of the reply after a dip that began in a pause: there is no
+  distance to compare it with.
 - `KBX_BARGE_REFRACTORY_US` (`2 s`): one barge-in per utterance.
-- Nothing acts while the microphone is muted (the observer's mute epoch), and
-  nothing acts where `audio_aec_active()` is true: the RLCD 4.2 keeps the wake
-  word barge-in and the spoken "Stop" through its canceller. The capability is
-  selected on both boards, so with `KBX aec off` on the RLCD this detector is
-  the fallback.
+- Nothing acts while the microphone is muted (the observer's mute epoch).
+- The RLCD 4.2 keeps its microphone open during its own chime. That runs at the normal
+  setting, so those frames count as overdriven: they say nothing and do not count as the
+  start of the reply.
 
-`KBX_VOICE_BARGE_IN` (Kconfig, selected by both board profiles) starts the task
-from `kombify_main.c`; without PSRAM for the pre-roll the detector still
-interrupts, only the spoken pre-roll is dropped.
+`KBX_VOICE_BARGE_IN` (Kconfig, selected by both board profiles) starts the task from
+`kombify_main.c`. Without PSRAM for the pre-roll the detector still interrupts, only
+the spoken pre-roll is dropped.
 
-## Bench calibration (round S3)
+## Bench check
 
-`coupling` is a per-board, per-room number. Measure it once per box on the
-bench, then keep the default in `barge_in.h` if it matches.
+There is no constant to calibrate. Check what the box has learned:
 
-1. Flash a build with `KBX_VOICE_BARGE_IN` (both release profiles select it).
-2. `KBX barge?` — expect `ready=1 applies=1`, the defaults (`coupling=24.0 dB`,
-   `margin=6.0 dB`, `floor=-55 dBFS`, `preroll=1200 ms`), `room=0 dBFS` (no reply
-   yet) and zeroed counters.
-3. Start a long agent reply in a quiet room, nobody speaking. Every duck logs
-   `voice over the reply: mic .. dBFS, playback .. dBFS, excess .. dB`; a
-   correctly calibrated box stays silent here. `KBX barge?` must keep
-   `ducks=0 commits=0`.
-4. Measure the loss with a reply-and-nothing-else window: play a reply in the
-   quiet room and read the pair `mic`/`playback` of the loudest frames (the
-   detector logs one line per duck, so provoke one with a knock on the table and
-   read that line). The speaker-to-microphone loss is `coupling = playback - mic`
-   — the echo is quieter than what played. Set it with
-   `KBX barge coupling <dB>` (until reboot) and repeat; the default in
-   `barge_in.h` is only a starting point and the setting is what the detector
-   uses.
-5. Speak over the reply from the listening position (50 cm, normal voice). One
-   `voice barge-in: ... excess .. dB` line, playback stops, and the transcript
-   of the next turn starts with the words spoken over the reply.
+1. `KBX barge?` before the first reply: `ready=1 known=1`, `leak=27.0 dB`,
+   zeroed counters. `late` counts the frames the detector read too late to know what was
+   played; it stays at `0`.
+2. Play one long reply, nobody speaking. `leak` falls below `5 dB`, `echo=` names the
+   strongest tap of the path (it must lie inside the 96 taps, not at either end), and
+   `commits` stays `0`. From the second reply on `ducks` does not grow any more; `hushes`
+   may, by a few per minute.
+3. `KBX barge trace 20` prints one line per 20 ms: microphone, rest and playback in
+   dBFS, `leak`, the evidence, and `V` (voice), `d` (ducked), `b` (frame says nothing).
+   Levels only, never audio. On the RLCD 4.2 `KBX aec?` shows the canceller during a
+   reply 18 dB (microphone and loopback) below its idle scale. `KBX barge?` counts the stages: `ducks`, `hushes`, `commits`.
 
-Lower `coupling` if the box dips its reply while nobody speaks (the constant
-claims more loss than the room has, so the echo looks like a voice); raise it if
-a person has to shout. The confirmation stage protects the answer even when the
-constant is wrong, so a mis-set value costs sensitivity, not an interrupted
-reply.
-
-## Acceptance on the physical round S3
+## Acceptance on the physical box
 
 1. A reply in a quiet room, no person: never interrupted, `commits=0`.
 2. A reply in the same room with a TV or music playing: never interrupted by the
    room, `commits=0`.
 3. A person speaking over the reply from 50 cm: playback stops within `600 ms`,
    the new turn hears the words spoken over the reply (pre-roll).
-4. A cough, a door or one loud word: at most a `1.3 s` dip of the reply, never
-   an interrupt.
-5. The wake word during a reply still works (it is the detector's sibling, not a
-   replacement), and a tap still stops the reply.
+4. Round S3: a sound of up to `0.2 s` (a cough, a door) is at most a short silence of the
+   reply, not an interrupt. RLCD 4.2: one loud word may end it.
+5. A tap still stops the reply, and the wake word works again as soon as it is over.
+   RLCD 4.2: the wake word and "Stop" also work while the reply plays, at every volume.
 6. Muted microphone: no barge-in at all.
-7. RLCD 4.2 unchanged with the canceller on: `KBX barge?` shows `applies=0`.
+7. All of this at the box's volume 100 (`KBX codec vol` is not that volume: 100 there is
+   32 dB over the box's setting and cuts the sound off in the codec): the box never answers
+   its own words. On the RLCD 4.2 step 3 holds where `KBX barge?` shows `voice=yes`.
 
 The same evidence belongs in the candidate acceptance run
 (`scripts/candidate-acceptance.mjs`) when the physical box is on the bench.

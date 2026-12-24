@@ -218,14 +218,14 @@ static kbx_voice_error_kind_t s_restart_kind;
 static int64_t s_restart_at_us;       /* next open not before */
 static bool s_turn_acted;             /* a tool ran in this session attempt */
 
-/* Fast route: in the follow-up window the prepared plain session also gets
- * its WebSocket dialed when the server keeps unstarted sockets open
- * ("pre-dial"), so a tap only sends `start`. Every mint reserves up to four
- * hours of the account's voice minutes until its DELETE, so an idle box
- * keeps no prepared session (the former always-warm cycle minted one every
- * 50 s). A server that closes an unstarted socket (today: after 5 s,
- * start_required) turns pre-dial off for PREDIAL_BLOCK_US; the prepared
- * ticket alone still saves the mint. */
+/* Pre-dial: in the follow-up window the prepared session (plain and
+ * Companion route alike) also gets its WebSocket dialed when the server
+ * keeps unstarted sockets open ("pre-dial"), so a tap only sends `start`.
+ * Every mint reserves up to four hours of the account's voice minutes until
+ * its DELETE, so an idle box keeps no prepared session (the former
+ * always-warm cycle minted one every 50 s). A server that closes an
+ * unstarted socket (today: after 5 s, start_required) turns pre-dial off
+ * for PREDIAL_BLOCK_US; the prepared ticket alone still saves the mint. */
 #define PREDIAL_EARLY_CLOSE_US ((int64_t)20 * 1000 * 1000)
 #define PREDIAL_BLOCK_US ((int64_t)30 * 60 * 1000 * 1000)
 /* The account token is refreshed in the background before a tap needs it:
@@ -310,6 +310,7 @@ static char s_last_switch_receipt[KBX_VOICE_CONTROL_ID_MAX + 1U];
  * follow-up capture. No network call is made from the UI task. */
 static bool s_mode_pending;
 static bool s_mode_sent;
+static bool s_mode_stopped; /* the person said stop before the receipt */
 static bool s_mode_initial;
 static int64_t s_mode_deadline_us;
 static char s_mode_request_id[48];
@@ -687,12 +688,25 @@ static bool s_uplink_stopped;
 static volatile bool s_cancel_ack_pending;
 static volatile bool s_cancel_drop_turn_end;
 static int64_t s_cancel_ack_deadline_us;
-/* dev17: the socket stopped taking uplink audio since this time (0 = no).
- * Audio stays in the PSRAM FIFO meanwhile; the turn ends only when the
- * wait or the backlog exceeds ~3 s, or the socket really closed. */
+/* The socket has taken no uplink audio since this time (0 = it does). The
+ * audio stays in the PSRAM FIFO meanwhile. How much audio waits is never a
+ * fault: the FIFO holds the whole turn on purpose while the session opens, and
+ * sending that much at once always fills the TCP send buffer first. Only a
+ * socket that takes nothing at all for UPLINK_STALL_MAX_US is broken
+ * (uplink_broken_locked). */
 static int64_t s_uplink_blocked_since_us;
-#define UPLINK_BACKLOG_MAX_US ((int64_t)3 * 1000 * 1000)
-#define UPLINK_BACKLOG_MAX_FRAMES 150U
+#define UPLINK_STALL_MAX_US ((int64_t)3 * 1000 * 1000)
+/* A pause of the socket worth a log line; during a catch-up the buffer is
+ * full and free again every round trip. */
+#define UPLINK_PAUSE_LOG_US ((int64_t)500 * 1000)
+/* More than this queued (0.5 s) is held speech on its way, not the live
+ * microphone. */
+#define UPLINK_LIVE_FRAMES 25U
+/* Frames per lifecycle pass (5 ms) while held speech goes out: about eight
+ * times as fast as it is spoken, with the pass's pause left to the display,
+ * the console and the wake word. */
+#define UPLINK_BURST_FRAMES 4U
+static int64_t s_uplink_catchup_since_us; /* held speech is going out (0 = no) */
 static int s_close_code;            /* last close frame code, 0 = none */
 /* Backstop only: writes go out when the socket reports room (dev15's
  * 300 ms per-frame limit failed on ordinary Wi-Fi gaps). */
@@ -843,11 +857,11 @@ static void queue_conversation_mode(bool initial)
     new_request_id(s_mode_request_id, sizeof(s_mode_request_id));
     s_mode_pending = true;
     s_mode_sent = false;
+    s_mode_stopped = false;
     s_mode_initial = initial;
     s_mode_deadline_us = esp_timer_get_time() + TALK_STARTUP_US;
     s_no_input_deadline_us = 0;
-    /* While the microphone records, the FIFO keeps every word through the
-     * request: the display stays on listening. */
+    /* The words go out while the request runs: the display stays on listening. */
     if (!s_talk_active) box_status_set(KBX_HOST_WAKE);
 }
 
@@ -1092,6 +1106,7 @@ static bool begin_capture_turn(bool play_cue)
     s_out_tail[0] = 0;
     s_uplink_stopped = false;
     s_uplink_blocked_since_us = 0;
+    s_uplink_catchup_since_us = 0;
     s_cancel_ack_pending = false;
     s_cancel_drop_turn_end = false;
     s_cancel_ack_deadline_us = 0;
@@ -1809,9 +1824,16 @@ static void warm_tick(bool wifi, bool provisioned_now, bool cloud)
         /* A prepared session carries its own history: never two spares. */
         prefetch_history(epoch);
     } else if (usable && cloud && s_prepare_wanted_until_us && !s_prepared && s_warm_history[0]) {
+        /* Companion route: the prepared session is pre-dialed like the plain
+         * one, so a wake hit in the follow-up window binds an open socket and
+         * sends start without a dial. A server that closes unstarted sockets
+         * backs this off below, exactly as on the plain route. */
         bool wanted = now < s_prepare_wanted_until_us;
         s_prepare_wanted_until_us = 0;
-        if (wanted) prepare_session(epoch);
+        if (wanted) {
+            prepare_session(epoch);
+            if (s_prepared && esp_timer_get_time() >= s_predial_blocked_until_us) predial_start();
+        }
     }
     s_bg_busy = false;
 }
@@ -1926,8 +1948,7 @@ static void handle_ws_text(const char *buf, size_t length)
              * streams from now on (the candidate may still be accepted), but
              * the display stays on listening: the person is speaking. The
              * server reads only audio while it verifies, so the governed mode
-             * request waits for "listening" (send_pending_mode) and does not
-             * hold the uplink here. */
+             * request waits for "listening" (send_pending_mode). */
             const bool verifying = cJSON_IsString(js) && !strcmp(js->valuestring, "verifying");
             if (verifying && !s_media_ready) {
                 s_media_ready = true;
@@ -1954,11 +1975,8 @@ static void handle_ws_text(const char *buf, size_t length)
                     xSemaphoreGive(s_pcm_lock);
                 }
                 /* Input already ended by a second tap: the buffered turn is
-                 * now being delivered, so the next visible phase is thinking.
-                 * While the microphone records, the FIFO keeps every word
-                 * through a pending mode request: that is listening. */
-                box_status_set(s_talk_active ? KBX_HOST_LISTENING :
-                    s_mode_pending ? KBX_HOST_WAKE : KBX_HOST_THINKING);
+                 * now being delivered, so the next visible phase is thinking. */
+                box_status_set(s_talk_active ? KBX_HOST_LISTENING : KBX_HOST_THINKING);
             }
         } else if (strcmp(type, "wake_verified") == 0) {
             /* The turn goes on. "matched" says whether the phrase was really
@@ -2050,8 +2068,10 @@ static void handle_ws_text(const char *buf, size_t length)
             } else {
                 /* A spoken tool may finish while a panel request is queued.
                  * Apply the server's actual mode without acknowledging that
-                 * separate request or releasing its uplink fence. */
-                s_conversation = receipt.mode == KBX_VOICE_MODE_CONVERSATION;
+                 * separate request. A person who said stop meanwhile ended the
+                 * conversation this receipt opens only now. */
+                s_conversation = receipt.mode == KBX_VOICE_MODE_CONVERSATION &&
+                    !(pending_match && s_mode_stopped);
                 if (pending_match) {
                     s_mode_pending = false;
                     s_mode_sent = false;
@@ -2064,7 +2084,9 @@ static void handle_ws_text(const char *buf, size_t length)
                     s_talk_active = false;
                     cue_listen_end();
                     clear_pcm(false);
-                } else if (!s_mode_pending && s_talk_active && s_media_ready) {
+                } else if (!s_mode_pending && s_talk_active && s_media_ready &&
+                           !s_input_final_received && !s_reply_started && !s_reply_done) {
+                    /* Not when the receipt comes after the question. */
                     box_status_set(KBX_HOST_LISTENING);
                 }
                 ESP_LOGI(TAG, "authenticated conversation mode=%s history=ready",
@@ -2135,16 +2157,17 @@ static void handle_ws_text(const char *buf, size_t length)
         }
         if (phases & KBX_VOICE_INTERRUPTED) {
             const int64_t now = esp_timer_get_time();
-            bool is_cancel_ack = false;
+            bool is_cancel_ack = false, voice_stop = false;
             const cJSON *meta = cJSON_GetObjectItemCaseSensitive(root, "provider_metadata");
             if (cJSON_IsObject(meta)) {
                 const cJSON *reason = cJSON_GetObjectItemCaseSensitive(meta, "reason");
-                if (cJSON_IsString(reason) && reason->valuestring &&
-                    (!strcmp(reason->valuestring, "client_cancel") ||
-                     !strcmp(reason->valuestring, "voice_stop"))) {
-                    is_cancel_ack = true;
-                }
+                voice_stop = cJSON_IsString(reason) && !strcmp(reason->valuestring, "voice_stop");
+                is_cancel_ack = voice_stop ||
+                    (cJSON_IsString(reason) && !strcmp(reason->valuestring, "client_cancel"));
             }
+            /* The server ends a conversation with the stop, but not one whose
+             * request still runs. */
+            if (voice_stop && s_mode_pending) s_mode_stopped = true;
             const bool was_replying = s_reply_started || s_output_seen;
             if (s_cancel_ack_pending) {
                 if (!is_cancel_ack) {
@@ -2190,15 +2213,9 @@ static void handle_ws_text(const char *buf, size_t length)
         if (!s_cancel_ack_pending && (phases & KBX_VOICE_INPUT_FINAL)) {
             s_cancel_drop_turn_end = false;
             s_input_final_received = true;
-            if (!audio_aec_active()) {
-                s_talk_active = false;
-                cue_listen_end();
-                clear_pcm(false);
-            } else {
-                /* Full-duplex AEC: keep mic capture and uplink streaming through
-                 * THINKING and SPEAKING so providers hear barge-in and "Stop". */
-                cue_listen_end();
-            }
+            s_talk_active = false;
+            cue_listen_end();
+            clear_pcm(false);
         }
         if (!s_cancel_ack_pending && (phases & KBX_VOICE_INPUT_FINAL) && !s_reply_started && !s_reply_done) {
             s_reply_deadline_us = esp_timer_get_time() + TALK_REPLY_US;
@@ -2309,9 +2326,8 @@ static int build_start_locked(char *start_frame, size_t capacity)
     ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s)", loc,
              voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
              wakeword_phrase_id(wakeword_get_phrase()));
-    const char *caps_block = audio_aec_active()
-        ? ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},\"duplex\":\"full_aec\",\"actions\":[\"timer\",\"volume\",\"mute\"],\"max_local_timers\":8}"
-        : ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},\"duplex\":\"full_energy\",\"actions\":[\"timer\",\"volume\",\"mute\"],\"max_local_timers\":8}";
+    const char *caps_block =
+        ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},\"duplex\":\"full_energy\",\"actions\":[\"timer\",\"volume\",\"mute\"],\"max_local_timers\":8}";
     if (s_session_agent) { /* only ever set for a Cloud session (bench mock aside) */
         /* No media provider: the server takes the voice model the account
          * (or this device) chose for the bound Companion. The Aura voice is
@@ -2418,11 +2434,15 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             s_close_code = code ? code : 1005;
             if (!s_predial && s_requested) {
                 s_uplink_stopped = true;
-                if (!s_restart_pending) {
+                if (code == 1000) s_session_end_seen = true;
+                /* A close before any answer costs the session, not the words:
+                 * the microphone keeps recording for the session that replaces
+                 * this one (restart_session). */
+                if (!s_restart_pending && (s_session_end_seen ||
+                    !restart_allowed_kind_locked("ws_closed", KBX_VOICE_ERR_SERVICE))) {
                     s_talk_active = false;
                     cue_listen_end();
                 }
-                if (code == 1000) s_session_end_seen = true;
                 s_ws_closed = true;
             }
             xSemaphoreGive(s_lock);
@@ -2490,11 +2510,11 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
                 xSemaphoreGive(s_lock);
                 break;
             }
-            const bool duplex = audio_aec_active();
-            /* Stop the producer before invalidating its queue on half-duplex
-             * boards. With AEC active, keep full-duplex mic uplink running so
-             * the server hears speech barge-in and spoken "Stop" in real time. */
-            if (s_talk_active && !duplex) {
+            /* Stop the producer before invalidating its queue. While the reply
+             * plays the box itself listens for a voice, also where it has an echo
+             * canceller: what that leaves of a loud reply is a question to the
+             * server, and the box would answer itself (barge_in.c). */
+            if (s_talk_active) {
                 s_talk_active = false;
                 cue_listen_end();
                 ESP_LOGI(TAG, "downlink %d B - talk stop (half-duplex)", ev->data_len);
@@ -2502,15 +2522,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
             s_output_seen = true;
             if (!s_reply_started) {
                 s_reply_started = true;
-                if (!duplex) {
-                    clear_pcm(false);
-                } else {
-                    xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
-                    s_pcm.hold = false;
-                    s_pcm.replay = 0;
-                    s_pcm.preroll = 0;
-                    xSemaphoreGive(s_pcm_lock);
-                }
+                clear_pcm(false);
             }
             s_reply_deadline_us = esp_timer_get_time() + TALK_REPLY_US;
             /* Raw S16 mono. Carry an odd leftover byte across WS fragments so
@@ -2815,6 +2827,23 @@ static void close_transport(void)
     forget_session();
 }
 
+/* Caller holds s_client_lock. Ends the current socket: stop while the session
+ * is open, then the close handshake. The client writes its close frame without
+ * a time limit, so a socket that takes nothing would keep this task and every
+ * waiter of the lock (display, console) for good: there the stop may not wait,
+ * and its failed write drops the connection first. */
+static void end_client(bool open)
+{
+    static const char STOP[] = "{\"type\":\"stop\"}";
+    const bool stuck = esp_websocket_client_kbx_writable(s_client, 0) == 0;
+    if (open || stuck)
+        esp_websocket_client_send_text(s_client, STOP, (int)(sizeof(STOP) - 1U),
+                                       pdMS_TO_TICKS(stuck ? 100 : 1000));
+    esp_websocket_client_close(s_client, pdMS_TO_TICKS(2000));
+    esp_websocket_client_destroy(s_client);
+    s_client = NULL;
+}
+
 static void close_session(void)
 {
     s_talk_active = false; /* uplink task ends its phase on its own */
@@ -2826,13 +2855,7 @@ static void close_session(void)
         /* An open socket always ends with stop and a close frame, and the
          * session DELETE (forget_session) only follows the close handshake:
          * the server must never see DELETE on a socket that is still open. */
-        if (s_ws_connected) {
-            static const char *STOP = "{\"type\":\"stop\"}";
-            esp_websocket_client_send_text(s_client, STOP, (int)strlen(STOP), pdMS_TO_TICKS(1000));
-        }
-        esp_websocket_client_close(s_client, pdMS_TO_TICKS(2000));
-        esp_websocket_client_destroy(s_client);
-        s_client = NULL;
+        end_client(s_ws_connected);
     }
     if (s_client_lock) xSemaphoreGive(s_client_lock);
     kbx_tls_preconnect_cancel(); /* an unused pre-connection ends with the turn */
@@ -2859,8 +2882,9 @@ static void send_pending_mode(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     /* After the server's "listening", not its "verifying": a server that
      * verifies a wake candidate reads only audio until the provider is
-     * connected and would drop the request, and the uplink holds its audio
-     * while a sent request waits for its receipt. */
+     * connected and would drop the request. The speech follows the request
+     * without waiting for its receipt: the server answers what needs the mode
+     * only after the change (docs/stack-integration.md). */
     bool send = s_requested && s_cloud_session && s_turn_listened && s_mode_pending &&
         !s_mode_sent && s_client && s_ws_connected && !s_ws_closed && !s_suspended &&
         s_agent_enabled && !audio_is_muted() && s_session_revision == s_revision;
@@ -2890,15 +2914,7 @@ static void send_pending_mode(void)
 static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
 {
     if (s_client_lock) xSemaphoreTake(s_client_lock, portMAX_DELAY);
-    if (s_client) {
-        if (s_ws_connected && !s_ws_closed) {
-            static const char *STOP = "{\"type\":\"stop\"}";
-            esp_websocket_client_send_text(s_client, STOP, (int)strlen(STOP), pdMS_TO_TICKS(1000));
-        }
-        esp_websocket_client_close(s_client, pdMS_TO_TICKS(2000));
-        esp_websocket_client_destroy(s_client);
-        s_client = NULL;
-    }
+    if (s_client) end_client(s_ws_connected && !s_ws_closed);
     if (s_client_lock) xSemaphoreGive(s_client_lock);
     kbx_tls_preconnect_cancel();
     s_ws_connected = false;
@@ -2951,6 +2967,7 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
      * other attempt keeps the fresh 30 s startup window. */
     s_request_deadline_us = held && s_t_tap ? s_t_tap + s_talk_max_us : now + TALK_STARTUP_US;
     s_uplink_blocked_since_us = 0;
+    s_uplink_catchup_since_us = 0;
     s_cancel_ack_pending = false;
     s_cancel_drop_turn_end = false;
     s_cancel_ack_deadline_us = 0;
@@ -3070,12 +3087,28 @@ static void send_pending_text(void)
     xSemaphoreGive(s_client_lock);
 }
 
-static void publish_ws_failure_locked(bool timeout);
+/* Caller holds s_lock; the request is still current. The socket took no audio
+ * for UPLINK_STALL_MAX_US or failed a write. The words are still in the FIFO:
+ * before any answer a fresh session hears the whole turn again
+ * (restart_session); otherwise the turn ends with the reason. */
+static void uplink_broken_locked(const char *code)
+{
+    if (restart_allowed_kind_locked(code, KBX_VOICE_ERR_SERVICE)) {
+        s_restart_pending = true;
+        s_restart_kind = KBX_VOICE_ERR_SERVICE;
+        strlcpy(s_restart_why, code, sizeof(s_restart_why));
+        return;
+    }
+    publish_locked(KBX_VOICE_ERR_SERVICE, 0, code);
+    cancel_request();
+}
 
+/* Sends at most one frame. True while held speech is still queued behind it,
+ * so the caller may send more in the same pass. */
 static bool drain_uplink(void)
 {
     int16_t frame[AUDIO_CAPTURE_16K_FRAME_SAMPLES];
-    enum { SEND_NONE, SEND_PCM, SEND_END, SEND_BACKLOG } action = SEND_NONE;
+    enum { SEND_NONE, SEND_PCM, SEND_END, SEND_STALLED } action = SEND_NONE;
     bool ok = true;
     uint32_t backlog = 0;
     xSemaphoreTake(s_client_lock, portMAX_DELAY);
@@ -3083,17 +3116,11 @@ static bool drain_uplink(void)
     uint32_t revision = s_revision;
     esp_websocket_client_handle_t client = s_client;
     bool transport_gone = !s_client || !s_ws_connected || s_ws_closed;
-    const bool duplex_streaming = audio_aec_active() && s_talk_active && !s_reply_done;
     if (!s_requested || !s_media_ready || !s_client || !s_ws_connected ||
         s_ws_closed || s_suspended || !s_agent_enabled || s_session_revision != s_revision ||
         audio_is_muted()) {
         ok = false;
-    /* A sent mode request holds the audio until its receipt; before the
-     * server's "listening" (a wake candidate being verified) it does not.
-     * Full-duplex AEC keeps streaming mic PCM through THINKING and SPEAKING. */
-    } else if ((!s_mode_pending || !s_turn_listened) &&
-               (duplex_streaming || (!s_input_final_received && !s_reply_started && !s_reply_done)) &&
-               !s_uplink_stopped) {
+    } else if (!s_input_final_received && !s_reply_started && !s_reply_done && !s_uplink_stopped) {
         xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
         backlog = s_pcm.count;
         bool want_end = backlog == 0 && s_input_complete && !s_audio_end_sent;
@@ -3102,25 +3129,37 @@ static bool drain_uplink(void)
          * gap fills the TCP send buffer, and a blocked write would also hold
          * the client lock the downlink reader needs. Not writable: keep the
          * audio in the PSRAM FIFO and retry on the next pass. */
-        bool writable = (backlog || want_end) &&
-            esp_websocket_client_kbx_writable(client, 0) > 0;
+        const bool waiting = backlog || want_end;
+        bool writable = waiting && esp_websocket_client_kbx_writable(client, 0) > 0;
         int64_t now = esp_timer_get_time();
-        if ((backlog || want_end) && !writable) {
+        if (backlog > UPLINK_LIVE_FRAMES) {
+            if (!s_uplink_catchup_since_us) {
+                s_uplink_catchup_since_us = now;
+                ESP_LOGI(TAG, "uplink: sending %u ms of held speech", (unsigned)(backlog * 20U));
+            }
+            /* The server has not heard the person yet, so silence is counted
+             * from the moment it has caught up. */
+            if (s_no_input_deadline_us && !s_input_heard)
+                s_no_input_deadline_us = now + no_input_us();
+        } else if (s_uplink_catchup_since_us && backlog <= UPLINK_BURST_FRAMES) {
+            ESP_LOGI(TAG, "uplink: held speech sent in %d ms, live now",
+                     (int)((now - s_uplink_catchup_since_us) / 1000));
+            s_uplink_catchup_since_us = 0;
+        }
+        if (waiting && !writable) {
             if (!s_uplink_blocked_since_us) {
                 s_uplink_blocked_since_us = now;
-                ESP_LOGI(TAG, "uplink waiting: socket send buffer full (backlog %u ms)",
-                         (unsigned)(backlog * 20U));
-            } else if (now - s_uplink_blocked_since_us > UPLINK_BACKLOG_MAX_US ||
-                       backlog > UPLINK_BACKLOG_MAX_FRAMES) {
-                action = SEND_BACKLOG;
+            } else if (now - s_uplink_blocked_since_us > UPLINK_STALL_MAX_US) {
+                action = SEND_STALLED;
                 ok = false;
             }
-        } else if (writable) {
-            if (s_uplink_blocked_since_us) {
-                ESP_LOGI(TAG, "uplink resumed after %d ms (backlog %u ms)",
+        } else {
+            if (s_uplink_blocked_since_us && now - s_uplink_blocked_since_us > UPLINK_PAUSE_LOG_US)
+                ESP_LOGI(TAG, "uplink resumed after %d ms (%u ms queued)",
                          (int)((now - s_uplink_blocked_since_us) / 1000), (unsigned)(backlog * 20U));
-                s_uplink_blocked_since_us = 0;
-            }
+            s_uplink_blocked_since_us = 0;
+        }
+        if (writable) {
             xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
             bool have = kbx_voice_buffer_pop(&s_pcm, frame);
             xSemaphoreGive(s_pcm_lock);
@@ -3139,6 +3178,11 @@ static bool drain_uplink(void)
                 box_status_set(KBX_HOST_THINKING);
             }
         }
+    } else {
+        /* There is no audio to send: nobody asks the socket, so this time says
+         * nothing about it. */
+        s_uplink_blocked_since_us = 0;
+        s_uplink_catchup_since_us = 0;
     }
     xSemaphoreGive(s_lock);
     /* Keep only the outbound gate across the internal websocket mutex. A
@@ -3161,27 +3205,31 @@ static bool drain_uplink(void)
      * awaited the WS mutex. Its newer half-duplex state wins, including
      * when that obsolete send fails after the server commits the turn. */
     if (!ok && s_requested && revision == s_revision &&
-        ((audio_aec_active() && s_talk_active && !s_reply_done) ||
-         (!s_input_final_received && !s_reply_started && !s_reply_done))) {
-        ++s_talk_faults;
-        if (action == SEND_BACKLOG) {
-            ESP_LOGW(TAG, "uplink backlog: socket not writable for %d ms, %u ms of audio queued; ending the turn",
+        !s_input_final_received && !s_reply_started && !s_reply_done) {
+        if (s_ws_closed || transport_gone) {
+            /* A real disconnect. The lifecycle pass sees the closed socket next
+             * and decides like for any other close: a fresh session that hears
+             * the turn again, or the "Connection dropped" card. */
+        } else if (action == SEND_STALLED) {
+            ++s_talk_faults;
+            ESP_LOGW(TAG, "uplink stalled: the socket took nothing for %d ms (%u ms of audio queued)",
                      (int)((esp_timer_get_time() - s_uplink_blocked_since_us) / 1000),
                      (unsigned)(backlog * 20U));
-            publish_locked(KBX_VOICE_ERR_SERVICE, 0, "uplink_backlog");
-        } else if (s_ws_closed || transport_gone) {
-            /* A real disconnect: the friendly "Connection dropped" card. */
-            if (!s_session_end_seen) publish_ws_failure_locked(false);
+            uplink_broken_locked("uplink_stalled");
         } else if (action != SEND_NONE) {
+            ++s_talk_faults;
             ESP_LOGW(TAG, "uplink send failed on a writable socket after %u frames",
                      (unsigned)s_talk_frames);
-            publish_locked(KBX_VOICE_ERR_SERVICE, 0, "uplink_send");
+            uplink_broken_locked("uplink_send");
+        } else {
+            /* Muted, suspended or switched off: the owner's action. */
+            ++s_talk_faults;
+            cancel_request();
         }
-        cancel_request();
     }
     xSemaphoreGive(s_lock);
     xSemaphoreGive(s_client_lock);
-    return ok;
+    return ok && action == SEND_PCM && backlog > 1U;
 }
 
 /* Caller holds s_lock; the request is still current. Why did the media
@@ -3364,7 +3412,7 @@ static void net_ws_task(void *arg)
             } else if (s_media_ready) {
                 send_pending_mode();
                 send_pending_text();
-                (void)drain_uplink();
+                for (unsigned n = 0; n < UPLINK_BURST_FRAMES && drain_uplink(); ++n) { }
                 bool capture_next = false;
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 /* Keep conversation context through the reply. Only its real
@@ -3428,8 +3476,7 @@ static void net_ws_task(void *arg)
             warm_tick(wifi, prov, cloud);
         }
         /* No Wi-Fi modem sleep while a turn runs: with it the AP-side latency
-         * (~110 ms mean, 340 ms peaks) stalled the uplink ACKs and ended turns
-         * with uplink_backlog. */
+         * (~110 ms mean, 340 ms peaks) stalls the uplink ACKs. */
         net_wifi_set_low_latency(s_requested);
         /* Drain faster than capture so startup PCM catches up in order. */
         vTaskDelay(pdMS_TO_TICKS(s_media_ready ? 5 : 20));
@@ -3551,11 +3598,11 @@ bool net_ws_talk_active(void)
 }
 
 /* Local capture counts as listening (the PSRAM FIFO keeps every word until
- * the server acknowledges). Connecting is shown only while a governed mode
- * change is pending or a finished utterance still waits for media. */
+ * the server acknowledges). Connecting is shown only while a finished
+ * utterance still waits for media. */
 bool net_ws_talk_connecting(void)
 {
-    return s_requested && !s_talk_active && (!s_media_ready || s_mode_pending);
+    return s_requested && !s_talk_active && !s_media_ready;
 }
 
 void net_ws_talk_cancel(void)
@@ -3691,8 +3738,7 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     bool wants_conversation = conversation || (wake && wake->conversation) ||
         (s_conversation_default && !wake_mute_epoch && kbx_cloud_server(s_url));
     if (s_turn_bound) wants_conversation = s_turn_conversation;
-    /* Only a Cloud session answers the request; elsewhere it would hold the
-     * uplink until the request deadline. */
+    /* Only a Cloud session answers the request. */
     if (wants_conversation && kbx_cloud_server(s_url))
         queue_conversation_mode(true);
     control_unlock();
@@ -3786,8 +3832,8 @@ bool net_ws_barge_in_cancel(uint32_t mute_epoch, const int16_t *preroll, size_t 
         }
         start_task = true;
     } else {
-        /* Capture is already actively running (full-duplex AEC): keep it live
-         * and reset reply state for the interrupting utterance. */
+        /* Capture is already actively running: keep it live and reset reply
+         * state for the interrupting utterance. */
         s_reply_started = false;
         s_reply_done = false;
         s_output_seen = false;
@@ -3881,26 +3927,6 @@ bool net_ws_wake_confirm(void)
     if (checking) confirm_wake_locked();
     control_unlock();
     return checking;
-}
-
-bool net_ws_conversation_start(void)
-{
-    if (!s_lock) return false;
-    (void)net_ws_wake_confirm();
-    control_lock();
-    if (!kbx_cloud_server(s_url)) {
-        /* The plain voice agent keeps the dialogue itself; a conversation
-         * is an ordinary turn without governed conversation control. */
-        control_unlock();
-        return s_requested ? true : start_talk_request(false, 0, NULL);
-    }
-    if (s_requested && s_agent_enabled && !s_suspended && !audio_is_muted() && kbx_cloud_server(s_url)) {
-        if (!s_conversation && !s_mode_pending) queue_conversation_mode(false);
-        control_unlock();
-        return true;
-    }
-    control_unlock();
-    return start_talk_request(true, 0, NULL);
 }
 
 bool net_ws_conversation_active(void)

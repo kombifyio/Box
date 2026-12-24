@@ -117,13 +117,17 @@ long hold:
 
 ## Screen
 
-- **Quick settings:** a downward swipe that starts in the top 64 px opens the
-  settings (56 px of travel, mostly vertical), as the round S3 board does from
-  its top bezel (`firmware/components/kbx_ui/touch.c`). The corner button
-  stays, now 56 px; a grab handle at the top edge shows where to swipe. Every
-  button in the sheet is 56 px high and the volume slider has a 20 px larger
-  touch area. LVGL reports touch-down and release to the input device, the
-  points in between are polled every 25 ms (`c6_ui.c`, `swipe_check`).
+- **Layout:** computed from the panel size by the S3 boards' display profile
+  (`firmware/components/kbx_ui/display_profile.c`).
+- **Settings:** a downward swipe that starts in the top strip opens them, as on
+  the round S3 board; the corner button does too, and a grab handle at the top
+  edge shows where to swipe. They are the same flat list as there
+  (`firmware/components/kbx_ui/ui_list.c`): volume, brightness, wake word,
+  follow-ups, language, design, Wi-Fi, account, version and, as the last row,
+  power off with a confirmation. A tap on the head or a swipe back closes them;
+  so does a voice turn or a minute without a touch. LVGL reports touch-down and
+  release to the input device, the points in between are polled every 25 ms
+  (`c6_ui.c`, `swipe_check`).
 - **Idle and active:** the values are the shared ones in `ui_theme.h`
   (`KBX_IDLE_MARK_*`, `KBX_STATE_FADE_MS`). At rest the kombify mark keeps 45 %
   of its colour (recoloured toward grey) at 62 % brightness; wake, connecting,
@@ -145,6 +149,10 @@ long hold:
   scrim, `KBX_REPLY_SCRIM_PCT`) and that one sentence (the last sentence of the
   transcript, never a log) is drawn in front in the 28 px face, the 20 px face
   above 110 characters. It stays 4 s after the turn, then the orb returns.
+- **Failures:** the screen says one sentence in the box's language, never a code;
+  the code is in the serial log. A failed sign-in offers to try again. The
+  sentences the S3 boards have too come from their text table
+  (`firmware/i18n/messages.json`, linked as constants in flash).
 
 ## Edge-device management
 

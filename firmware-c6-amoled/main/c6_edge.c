@@ -18,6 +18,7 @@
 #include "c6_voice.h"
 #include "c6_wake.h"
 #include "net_wifi.h"
+#include "wifi_handover.h"
 
 static const char *TAG = "c6_edge";
 
@@ -27,7 +28,7 @@ static const char *TAG = "c6_edge";
 #define NVS_NS      "c6_edge"
 #define ID_MAX      56
 #define SUB_MAX     192
-#define REQ_CAP     1536
+#define REQ_CAP     (1536 + WIFI_HANDOVER_MEMBER_CAP)
 #define US(s)       ((int64_t)(s) * 1000000)
 #define BOOT_HOLD_US     US(25)    /* Wi-Fi, clock and token settle first */
 #define POLL_DEFAULT_S   60        /* x-kombify-poll-after: 10 while the account UI is open, else 60 */
@@ -66,6 +67,7 @@ static volatile bool s_poke;
 static local_t s_snap;               /* local values at the last sync */
 static bool s_snap_valid;
 static int s_last_status;
+static bool s_check_in;              /* the last answer asks for a check-in now */
 static int s_poll_s = POLL_DEFAULT_S;
 static uint32_t s_stale_rev;         /* account revision below s_applied, first seen at: */
 static int64_t s_stale_first_us;
@@ -310,7 +312,7 @@ static uint32_t local_hash(void)
     uint32_t h = 2166136261u;
     const unsigned char *p = (const unsigned char *)&l;
     for (size_t i = 0; i < sizeof(l); i++) h = (h ^ p[i]) * 16777619u;
-    uint32_t extra[3] = { s_applied, s_pending, s_rejected };
+    uint32_t extra[4] = { s_applied, s_pending, s_rejected, wifi_handover_mark() };
     p = (const unsigned char *)extra;
     for (size_t i = 0; i < sizeof(extra); i++) h = (h ^ p[i]) * 16777619u;
     return h;
@@ -331,13 +333,15 @@ static bool build_checkin(void)
     if (sn <= 0 || (size_t)sn >= sizeof(sync) - 1) return false;
     sync[sn++] = '}';
     sync[sn] = 0;
+    char wifi[WIFI_HANDOVER_MEMBER_CAP];
+    wifi_handover_member(wifi, sizeof(wifi));
     int n = snprintf(s_req, sizeof(s_req),
                      "{\"schema\":\"kombify.edge_device.checkin.v1\",\"kind\":\"kombify-box\",\"board\":\"" BOARD_ID
                      "\",\"firmware_version\":\"%s\",\"display_name\":\"kombify Box C6\"%s%s%s,\"reported\":%s,"
                      "\"sync\":%s,\"firmware_update\":{\"state\":\"idle\",\"detail\":\"\",\"progress_percent\":0,"
-                     "\"handled_request\":0}}",
+                     "\"handled_request\":0}%s}",
                      esp_app_get_description()->version, ip[0] ? ",\"local_ip\":\"" : "", ip, ip[0] ? "\"" : "", rep,
-                     sync);
+                     sync, wifi);
     return n > 0 && (size_t)n < sizeof(s_req);
 }
 
@@ -529,7 +533,7 @@ static int gw_call(const char *method, const char *suffix, const char *extra, co
     char url[sizeof(BASE_URL) + ID_MAX + 12];
     snprintf(url, sizeof(url), BASE_URL "%s%s", s_id, suffix);
     int poll_after = 0;
-    s_last_status = c6_voice_gateway_call(method, url, extra, body, resp, etag, &poll_after);
+    s_last_status = c6_voice_gateway_call(method, url, extra, body, resp, etag, &poll_after, &s_check_in);
     /* The Gateway tells how soon the account UI wants the next poll. */
     if (s_last_status >= 200 && s_last_status < 400 && poll_after > 0) {
         int clamped = poll_after < POLL_MIN_S ? POLL_MIN_S : poll_after > POLL_MAX_S ? POLL_MAX_S : poll_after;
@@ -577,6 +581,7 @@ static bool do_checkin(bool *seed)
             free(doc);
         }
     }
+    wifi_handover_note(root);
     cJSON_Delete(root);
     return true;
 }
@@ -588,6 +593,7 @@ static bool do_poll(bool *seed, bool *need_checkin)
     const char *resp, *etag;
     int status = gw_call("GET", "/settings", extra[0] ? extra : NULL, NULL, &resp, &etag);
     s_last_poll_us = esp_timer_get_time();
+    if (s_check_in) *need_checkin = true;
     if (status == 304) {
         ESP_LOGI(TAG, "settings http=304 (revision %lu)", (unsigned long)s_seen_rev);
         if (s_seen_valid && s_seen_rev && s_seen_rev < s_applied && stale_confirmed(s_seen_rev) &&
@@ -750,6 +756,7 @@ void c6_edge_run(const char *bearer)
     }
     ESP_LOGI(TAG, "cycle %s in %d ms (checkin=%d poll=%d)", ok ? "ok" : "failed",
              (int)((esp_timer_get_time() - t0) / 1000), (int)due.checkin, (int)due.poll);
+    wifi_handover_apply(s_id);
 }
 
 unsigned c6_edge_wait_ms(unsigned max_ms)
