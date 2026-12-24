@@ -2297,6 +2297,10 @@ static const char *speech_voice(void)
     }
 }
 
+/* A Companion wake start (capabilities and wake candidate) is about 510
+ * bytes; both senders use this size and send nothing when it does not fit. */
+#define START_FRAME_MAX 768
+
 /* Caller holds s_lock. Server VAD commits turns (toggle-talk: box listens
  * until the user taps again); protocol.go StartFrame.ActivityDetection.
  * Provider only when explicitly set (empty = server default). */
@@ -2395,11 +2399,11 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         uint32_t freeh = esp_get_free_heap_size();
         ESP_LOGI(TAG, "ws connected in %d ms (heap free=%u, delta since open=%d) - sending start",
                  (int)s_ws_dial_ms, (unsigned)freeh, (int)((int64_t)s_heap_at_open - (int64_t)freeh));
-        char start_frame[768];
-        build_start_locked(start_frame, sizeof(start_frame));
-        int sent = s_client ? esp_websocket_client_send_text(s_client, start_frame,
-            (int)strlen(start_frame), pdMS_TO_TICKS(2000)) : -1;
-        s_ws_connected = sent == (int)strlen(start_frame);
+        char start_frame[START_FRAME_MAX];
+        int len = build_start_locked(start_frame, sizeof(start_frame));
+        int sent = s_client && len > 0 && (size_t)len < sizeof(start_frame) ?
+            esp_websocket_client_send_text(s_client, start_frame, len, pdMS_TO_TICKS(2000)) : -1;
+        s_ws_connected = sent > 0 && sent == len;
         s_start_sent = s_ws_connected;
         if (!s_t_ws) s_t_ws = esp_timer_get_time();
         if (!s_ws_connected) {
@@ -2700,7 +2704,10 @@ static esp_err_t ws_dial(void)
  * inside the same tap without an error. */
 static void send_start_now(void)
 {
-    char frame[448];
+    /* The wake candidate made this frame longer than the former 448 bytes:
+     * the truncated start was refused (start_required) and every wake turn
+     * on a pre-dialed socket opened a second session. */
+    char frame[START_FRAME_MAX];
     xSemaphoreTake(s_client_lock, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool go = s_client && s_ws_connected && !s_ws_dropped && !s_start_sent && s_requested &&
@@ -2709,7 +2716,8 @@ static void send_start_now(void)
     esp_websocket_client_handle_t c = s_client;
     if (go) downlink_reset();
     xSemaphoreGive(s_lock);
-    bool ok = go && esp_websocket_client_send_text(c, frame, len, pdMS_TO_TICKS(2000)) == len;
+    bool ok = go && len > 0 && (size_t)len < sizeof(frame) &&
+        esp_websocket_client_send_text(c, frame, len, pdMS_TO_TICKS(2000)) == len;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (go) {
         s_start_sent = ok;
