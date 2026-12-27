@@ -20,8 +20,8 @@
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "kbx_nvs.h"
 #include "nvs.h"
-#include "nvs_flash.h"
 
 static const char *TAG = "kbx_board";
 
@@ -126,7 +126,7 @@ static int board_index(const char *id)
 
 static void nvs_sync(bool conclusive)
 {
-    esp_err_t err = nvs_flash_init();   /* net_wifi_init repeats it and repairs a full partition */
+    esp_err_t err = kbx_nvs_init();   /* the one shared init; app_main already ran it */
     if (err != ESP_OK) return;
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;

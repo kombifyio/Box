@@ -5,8 +5,8 @@
 #include <strings.h>
 
 #include "esp_log.h"
+#include "kbx_nvs.h"
 #include "nvs.h"
-#include "nvs_flash.h"
 
 static const char *TAG = "kbx_i18n";
 
@@ -91,7 +91,7 @@ static void nvs_write_tag(const char *tag)
 
 void i18n_init(void)
 {
-    esp_err_t err = nvs_flash_init();
+    esp_err_t err = kbx_nvs_init();   /* the one shared init; app_main already ran it */
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "nvs unavailable (%s) - English", esp_err_to_name(err));
         return;

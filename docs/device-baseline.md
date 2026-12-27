@@ -39,8 +39,8 @@ Constraints found on the way, still binding:
   share an 8,192-byte bound in PSRAM.
 - The output default is 24 kHz to match the provider; a 16 kHz default stretches
   playback.
-- Explicit playback completion is signalled so a reply below the 32,000-byte
-  jitter prebuffer starts and drains; the exact short-reply boundary is
+- Explicit playback completion is signalled so a reply below the 640 ms
+  jitter prebuffer (30,720 bytes at 24 kHz) starts and drains. The exact short-reply boundary is
   unverified on the physical speaker.
 - GitHub's signed asset redirect used an 875-character request target, so the OTA
   client's transmit buffer is set to 4096 bytes (ESP-IDF default 512).

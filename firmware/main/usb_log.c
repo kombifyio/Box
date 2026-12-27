@@ -20,6 +20,7 @@
 #include "esp_memory_utils.h"
 #include "esp_log.h"
 #include "esp_core_dump.h"
+#include "esp_partition.h"
 #include "panic_record.h"
 #include "tusb.h"
 #include "box_status.h"
@@ -889,6 +890,21 @@ static bool usb_log_handle_ota_command(const char *line)
         kbx_board_hw_log();
         return true;
     }
+    if (strcasecmp(line, "nvs?") == 0) {
+        /* Read-only diagnostics (docs/at-rest-credentials.md): whether this
+         * image was built with encrypted NVS, and whether the reserved
+         * nvs_keys partition is in the running table. Never writes. */
+        const esp_partition_t *keys = esp_partition_find_first(
+            ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS_KEYS, "nvs_keys");
+#ifdef CONFIG_NVS_ENCRYPTION
+        const char *encryption = "on";
+#else
+        const char *encryption = "off";
+#endif
+        ESP_LOGI("kbx_nvs", "nvs: encryption=%s nvs_keys=%s", encryption,
+                 keys ? "present" : "absent");
+        return true;
+    }
     if (strcasecmp(line, "board?") == 0) {
         kbx_board_identity_log();
         kbx_board_hw_log();
@@ -954,7 +970,7 @@ static bool usb_log_handle_ota_command(const char *line)
 static bool usb_log_mismatch_allowed(const char *line)
 {
     static const char *const allowed[] = {
-        "version?", "hw?", "board?", "reboot", "bootloader", "update", "update?", "ota", "ota?", "ota-begin",
+        "version?", "hw?", "board?", "nvs?", "reboot", "bootloader", "update", "update?", "ota", "ota?", "ota-begin",
         "wifi", "wifi?", "sync", "sync?", "cloud?", "coredump?", "coredump", "heap?", "remote", "remote?",
     };
     const char *p = line;

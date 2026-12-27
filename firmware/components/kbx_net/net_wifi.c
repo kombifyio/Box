@@ -24,7 +24,8 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "nvs_flash.h"
+#include "kbx_nvs.h"
+#include "nvs.h"
 
 #include "bt_radio.h"
 #include "net_wifi.h"
@@ -382,11 +383,13 @@ static esp_err_t ensure_wifi_driver(void)
         return ESP_OK;
     }
 
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "nvs erase");
-        err = nvs_flash_init();
-    }
+    /* The one shared NVS init (kbx_nvs.h, docs/at-rest-credentials.md):
+     * app_main already ran it before board probe/i18n, so encrypted builds
+     * secure-init through the HMAC scheme and plain builds init plainly;
+     * this call only returns that stored result. Fail closed on error:
+     * never erase here (that would destroy the stored pairing and Wi-Fi
+     * credentials) and never fall back to a plaintext init. */
+    esp_err_t err = kbx_nvs_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "nvs init: %s", esp_err_to_name(err));
         return err;

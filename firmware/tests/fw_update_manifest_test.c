@@ -66,6 +66,14 @@ int main(void)
     assert(!fw_update_manifest_parse(ambiguous, &out));
     snprintf(ambiguous, sizeof(ambiguous), "{\"version\":\"0.40.0\\u0000/other\",%s", valid + 1);
     assert(!fw_update_manifest_parse(ambiguous, &out));
+    /* Closed member set: an unknown field rides along nowhere, a duplicated
+     * known field still refuses, and nested junk is not a member at all. */
+    snprintf(ambiguous, sizeof(ambiguous), "{\"signature\":\"aa\",%s", valid + 1);
+    assert(!fw_update_manifest_parse(ambiguous, &out));
+    snprintf(ambiguous, sizeof(ambiguous), "{\"size\":4096,%s", valid + 1);
+    assert(!fw_update_manifest_parse(ambiguous, &out));
+    snprintf(ambiguous, sizeof(ambiguous), "{\"extra\":{\"nested\":1},%s", valid + 1);
+    assert(!fw_update_manifest_parse(ambiguous, &out));
     /* The probed board selects and must match the manifest: a 1.85C box
      * never accepts the RLCD manifest, and each board keeps its asset names. */
     static const char rlcd[] = "waveshare-esp32s3-rlcd-4.2";

@@ -5,5 +5,5 @@ idf_component_register(
     SRCS "system_i2c.c" "board_identity.c"
     INCLUDE_DIRS "include"
     REQUIRES esp_driver_gpio esp_driver_i2c
-    PRIV_REQUIRES nvs_flash
+    PRIV_REQUIRES kbx_nvs nvs_flash
 )

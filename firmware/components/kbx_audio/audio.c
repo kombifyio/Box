@@ -113,6 +113,7 @@ static RingbufHandle_t s_agent_rb = NULL;
 /* Serializes ring/EOF state, never I2S writes or sleeps. Flush is synchronous
  * so an old queued flush cannot discard the next stream's PCM or EOF. */
 static SemaphoreHandle_t s_agent_lock = NULL;
+static TaskHandle_t s_agent_task = NULL;
 static bool s_agent_complete = false;
 static uint32_t s_agent_epoch = 0;
 static volatile bool s_agent_holdoff = false;
@@ -552,10 +553,17 @@ static void mic_near_speaker(bool near)
  * CDC `KBX spkrate 16|24` offers an operator override. Direct I2S, not the
  * 12 KB USB speaker ring. */
 #define AGENT_RING_BYTES      (256 * 1024)
-#define AGENT_PREBUFFER_BYTES 32000          /* 1.0 s @ 16 kHz / 0.67 s @ 24 kHz */
+/* Six 100 ms WebSocket chunks can still run dry on a delayed stream.
+ * Keep one more chunk on coarse streams. EOF still releases short replies. */
+#define AGENT_PREBUFFER_MS    640U
 #define AGENT_CHUNK_SAMPLES   480            /* 30 ms @ 16 kHz / 20 ms @ 24 kHz */
 #define AGENT_CHUNK_BYTES     (AGENT_CHUNK_SAMPLES * (int)sizeof(int16_t))
 #define AGENT_UPSAMPLE_MAX    3
+
+static size_t agent_prebuffer_bytes(uint32_t hz)
+{
+    return (hz / 1000U) * sizeof(int16_t) * AGENT_PREBUFFER_MS;
+}
 
 static void agent_spk_task(void *arg)
 {
@@ -579,7 +587,7 @@ static void agent_spk_task(void *arg)
         if (!draining) {
             UBaseType_t waiting = 0;
             vRingbufferGetInfo(s_agent_rb, NULL, NULL, NULL, NULL, &waiting);
-            if (waiting >= AGENT_PREBUFFER_BYTES || (s_agent_complete && waiting > 0)) {
+            if (waiting >= agent_prebuffer_bytes(s_agent_src_hz) || (s_agent_complete && waiting > 0)) {
                 draining = true;
                 s_agent_draining = true;
                 underruns = 0;
@@ -595,7 +603,10 @@ static void agent_spk_task(void *arg)
             }
             xSemaphoreGive(s_agent_lock);
             mic_near_speaker(false);
-            vTaskDelay(pdMS_TO_TICKS(20));
+            /* A notification is only a wakeup. Recheck the epoch, EOF and
+             * ring under the lock even after a flush or a stale wakeup.
+             * Retry a failed microphone gain change while idle. */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
         }
         size_t got = 0;
@@ -663,7 +674,9 @@ esp_err_t audio_play_agent_24k(const int16_t *pcm, size_t samples)
             return ESP_OK; /* A cancelled chunk must not enter a new stream. */
         }
         bool sent = xRingbufferSend(s_agent_rb, pcm, samples * sizeof(int16_t), 0) == pdTRUE;
+        bool wake = sent && !s_agent_draining;
         xSemaphoreGive(s_agent_lock);
+        if (wake && s_agent_task) xTaskNotifyGive(s_agent_task);
         if (sent) return ESP_OK;
         if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(50)) {
             ++s_agent_drops;
@@ -702,6 +715,7 @@ void audio_play_agent_complete(void)
     xSemaphoreTake(s_agent_lock, portMAX_DELAY);
     if (!s_agent_holdoff) s_agent_complete = true;
     xSemaphoreGive(s_agent_lock);
+    if (s_agent_task) xTaskNotifyGive(s_agent_task);
 }
 
 void audio_play_agent_holdoff(void)
@@ -2803,7 +2817,7 @@ esp_err_t audio_init(void)
                                                MALLOC_CAP_SPIRAM);
     }
     if (s_agent_rb) {
-        if (xTaskCreate(agent_spk_task, "kbx_va_spk", 4096, NULL, 9, NULL) != pdPASS) {
+        if (xTaskCreate(agent_spk_task, "kbx_va_spk", 4096, NULL, 9, &s_agent_task) != pdPASS) {
             ESP_LOGW(TAG, "agent-spk task failed - downlink playback off");
             vRingbufferDeleteWithCaps(s_agent_rb);
             s_agent_rb = NULL;

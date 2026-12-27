@@ -30,6 +30,7 @@ idf_component_register(
              esp_wifi esp_netif esp_event nvs_flash app_update esp_app_format esp_http_client esp-tls mbedtls
              esp_websocket_client tcp_transport espressif__cjson esp_lvgl_port lvgl esp32_c6_touch_amoled_1_8
              espressif__esp-tflite-micro esphome__esp-micro-speech-features
+    PRIV_REQUIRES kbx_nvs
 )
 
 # No PSRAM: the control-message reassembly buffer is 8 KiB instead of 64 KiB.

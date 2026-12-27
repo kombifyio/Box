@@ -27,6 +27,7 @@
 #include "lan_console.h"
 #include "net_wifi.h"
 #include "net_ws.h"
+#include "kbx_nvs.h"
 #include "lan_pair.h"
 #include "touch.h"
 #include "usb_log.h"
@@ -84,6 +85,13 @@ static void board_mismatch_main(void)
 
 void app_main(void)
 {
+    /* NVS first, once (kbx_nvs.h): board probe and i18n read NVS before
+     * net_wifi_init(), and encrypted builds must secure-init before any of
+     * them can open a namespace. board_mismatch_main()'s i18n_init() is
+     * covered because this runs before that branch too. */
+    if (kbx_nvs_init() != ESP_OK) {
+        ESP_LOGE(TAG, "nvs init failed - continuing without stored settings");
+    }
     /* Which board the hardware is, before any driver touches a pin. Holds
      * the battery power latch of a board that has one (1.85C). */
     kbx_board_identity_probe();

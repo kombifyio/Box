@@ -16,6 +16,13 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # OTA rollback: images installed over OTA boot as PENDING_VERIFY and
 # automatically fall back to the previous slot unless they are marked valid.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# Encrypted NVS stays OFF until the owner's hardware-lifecycle decision
+# (docs/at-rest-credentials.md): enabling CONFIG_NVS_ENCRYPTION (with
+# CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC) switches the single kbx_nvs_init()
+# entry point, called first in app_main, to the HMAC secure-init fail-closed
+# and burns the eFuse HMAC key on the migration boot. The nvs_keys partition is
+# reserved (partitions.csv) so enabling it later moves nothing. KBX nvs?
+# reports encryption=off|on for bench checks.
 # LAN development pulls kombify_box.bin over plain HTTP from a development PC.
 # HTTPS still uses the CRT bundle when the URL is https://.
 CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP=y

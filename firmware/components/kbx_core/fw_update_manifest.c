@@ -60,6 +60,22 @@ bool fw_update_manifest_parse_board(const char *json, const char *want_board, fw
     if (!json || !out || strlen(json) > 2048 || strstr(json, "\\u0000")) return false;
     cJSON *root = cJSON_ParseWithOpts(json, NULL, true);
     if (!cJSON_IsObject(root)) { cJSON_Delete(root); return false; }
+    /* Closed member set: the publisher (firmware-manifest.mjs) emits exactly
+     * these seven fields. An unknown or duplicated member is refused rather
+     * than ignored, so a smuggled field can never ride along into a later
+     * schema interpretation (docs/ota-security-review.md F1). */
+    static const char *const k_members[] = {
+        "schema_version", "board", "version", "source_sha", "sha256", "elf_sha256", "size",
+    };
+    const cJSON *member;
+    cJSON_ArrayForEach(member, root) {
+        bool known = false;
+        if (member->string) {
+            for (size_t i = 0; i < sizeof(k_members) / sizeof(k_members[0]); ++i)
+                if (!strcmp(member->string, k_members[i])) known = true;
+        }
+        if (!known) { cJSON_Delete(root); return false; }
+    }
     const cJSON *schema = field(root, "schema_version");
     const cJSON *board = field(root, "board");
     const cJSON *version = field(root, "version");

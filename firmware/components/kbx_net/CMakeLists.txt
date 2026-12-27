@@ -4,7 +4,7 @@ idf_component_register(
     SRCS "net_wifi.c" "bt_radio.c" "kbx_tls.c"
     INCLUDE_DIRS "include"
     REQUIRES tcp_transport
-    PRIV_REQUIRES esp_wifi esp_netif esp_event esp_timer nvs_flash bt esp-tls mbedtls pthread
+    PRIV_REQUIRES esp_wifi esp_netif esp_event esp_timer kbx_nvs nvs_flash bt esp-tls mbedtls pthread
 )
 # kbx_tls sets _get_socket and the error container of its transport; both are
 # only reachable through tcp_transport's private header.
