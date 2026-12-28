@@ -121,6 +121,9 @@ typedef struct {
     size_t preroll_frames;
     bool silent;             /* no chime and no Listening before the verdict */
     bool conversation;       /* the turn continues an interrupted conversation */
+    bool has_acoustic;       /* peak_dbfs and snr_db captured at detection time */
+    int8_t peak_dbfs;        /* peak dBFS of the wake window (-99 .. 0) */
+    int8_t snr_db;           /* estimated SNR over ambient floor (0 .. 60 dB) */
 } net_ws_wake_t;
 
 bool net_ws_talk_start_for_wakeword(uint32_t mute_epoch, const net_ws_wake_t *wake);

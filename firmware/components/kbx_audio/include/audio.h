@@ -77,6 +77,7 @@ void audio_play_agent_complete(void);
 void audio_play_agent_holdoff(void);
 void audio_play_agent_resume(void);
 bool audio_play_agent_idle(void);
+uint32_t audio_play_agent_prebuffer_ms(void);
 uint32_t audio_play_agent_src_hz(void);
 esp_err_t audio_play_agent_set_src_hz(uint32_t hz);
 

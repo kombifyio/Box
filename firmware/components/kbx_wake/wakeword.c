@@ -267,10 +267,13 @@ static float s_applied_cutoff;
 #define SENS_MIN         (-2)
 #define SENS_MAX         2
 #define SENS_STEP        0.6f    /* logit units per sensitivity step */
+#define CAND_SENS_STEP   0.35f   /* gentler logit step for stage-one candidate cutoff */
 #define EASE_MAX         0.9f    /* 1.5 steps */
 #define EASE_LEARN_STEP  0.15f   /* one learning signal */
 #define CUTOFF_MIN       0.50f
 #define CUTOFF_MAX       0.999f
+#define CAND_CUTOFF_MIN  0.30f
+#define CAND_CUTOFF_MAX  0.85f
 #define NEAR_BAND        1.0f    /* near miss: window mean reached logit(cutoff) - 1.0 */
 #define NEAR_REPEAT_US   (8LL * 1000 * 1000)  /* a hit this soon after a near miss = repeated phrase */
 #define LEARN_SAVE_US    (10LL * 60 * 1000 * 1000)  /* NVS: at most one write per 10 minutes */
@@ -281,9 +284,10 @@ static volatile bool s_adaptive = true;
 static volatile float s_ease;            /* learned, logit units, current phrase */
 static volatile bool s_ease_dirty;       /* learned changed, not yet in NVS */
 static int64_t s_ease_saved_us = -LEARN_SAVE_US;
-/* Stage-two verdict bookkeeping: the last candidate's score and the standalone
- * cutoff at that hit; the server's verdict arrives later (net_ws). */
+/* Stage-two verdict bookkeeping: the last candidate's score, standalone cutoff
+ * and whether it followed a near miss; the server's verdict arrives later. */
 static volatile bool s_verdict_open;
+static volatile bool s_verdict_after_near;
 static volatile float s_verdict_score, s_verdict_cutoff;
 static volatile uint32_t s_stat_hits, s_stat_near, s_stat_verified, s_stat_rejected;
 /* Check-in copy of the counters: refreshed at most every 10 minutes so the
@@ -386,6 +390,33 @@ static int recent_peak_dbfs(void)
     int best = 99;
     for (int i = 0; i < LEVEL_FRAMES; i++) if (s_level_db[i] < best) best = s_level_db[i];
     return -best;
+}
+
+/* Estimate ambient noise floor over the last 1.5 s using the 20th-percentile
+ * quietest valid frame (~15th quietest of 75 frames). Returns dBFS (-99..0). */
+static int recent_noise_floor_dbfs(void)
+{
+    uint8_t vals[LEVEL_FRAMES];
+    int n = 0;
+    for (int i = 0; i < LEVEL_FRAMES; i++) {
+        if (s_level_db[i] < 99) vals[n++] = s_level_db[i];
+    }
+    if (n == 0) return -99;
+    /* Insertion sort on <= 75 bytes: fast and stack-bounded. */
+    for (int i = 1; i < n; i++) {
+        uint8_t key = vals[i];
+        int j = i - 1;
+        while (j >= 0 && vals[j] > key) {
+            vals[j + 1] = vals[j];
+            --j;
+        }
+        vals[j + 1] = key;
+    }
+    /* Larger -dBFS values are quieter; pick 80th percentile of -dBFS (= 20th
+     * percentile of amplitude) to stay below speech syllables. */
+    int idx = (n * 4) / 5;
+    if (idx >= n) idx = n - 1;
+    return -(int)vals[idx];
 }
 
 static bool may_observe(void)
@@ -521,6 +552,28 @@ static float standalone_cutoff(void)
     return c < CUTOFF_MIN ? CUTOFF_MIN : c > CUTOFF_MAX ? CUTOFF_MAX : c;
 }
 
+/* The stage-one candidate cutoff (two-stage wake word): the phrase's candidate
+ * baseline shifted by a bounded share of the account's sensitivity and learned
+ * offset so sensitivity and adaptation reach stage one without flooding the
+ * hourly server verification budget. 0 when the phrase has no candidate stage. */
+static float candidate_cutoff(void)
+{
+    const float base = k_phrases[s_phrase].candidate;
+    if (base <= 0.0f) return 0.0f;
+    const float standalone = standalone_cutoff();
+    const float hi = standalone > 0.0f ? fminf(CAND_CUTOFF_MAX, standalone) : CAND_CUTOFF_MAX;
+    if (s_threshold > 0.0f) {
+        return base > hi ? hi : base;
+    }
+    const int sens = s_sens;
+    const float ease = s_adaptive ? s_ease : 0.0f;
+    float c = base;
+    if (sens != 0 || ease != 0.0f) {
+        c = sigmoid_f(logit_f(base) - CAND_SENS_STEP * (float)sens - 0.5f * ease);
+    }
+    return c < CAND_CUTOFF_MIN ? CAND_CUTOFF_MIN : c > hi ? hi : c;
+}
+
 /* One learning step on the offset (positive = react more easily). Only when the
  * account lets the box adapt and no hand-set threshold rules. */
 static void learn(float delta)
@@ -548,26 +601,30 @@ static void learn_persist(void)
 }
 
 /* The server's verdict on the last candidate (net_ws: wake_verified or
- * wake_rejected). A phrase the standalone cutoff would have missed that the
- * server confirmed means: react more easily. A candidate the standalone cutoff
- * would have accepted that the server rejected (a false accept) means: less. */
-void wakeword_note_verdict(bool verified)
+ * wake_rejected). Only true acoustic verdicts teach the detector: verifier
+ * unavailability (fail-open matched=false) and multi-device arbitration loss
+ * pass WAKE_VERDICT_IGNORED and leave both stats and learned offset intact. */
+void wakeword_note_verdict(wake_verdict_t verdict)
 {
     if (!s_verdict_open) return;
     s_verdict_open = false;
+    const bool after_near = s_verdict_after_near;
+    s_verdict_after_near = false;
+    if (verdict == WAKE_VERDICT_IGNORED) return;
     const float score = s_verdict_score, cutoff = s_verdict_cutoff;
-    if (verified) {
+    if (verdict == WAKE_VERDICT_MATCHED) {
         ++s_stat_verified;
-        if (score < cutoff) learn(EASE_LEARN_STEP);
+        if (score < cutoff || after_near) learn(EASE_LEARN_STEP);
     } else {
         ++s_stat_rejected;
         if (score >= cutoff) learn(-EASE_LEARN_STEP);
     }
 }
 
-/* Standalone near miss: the window mean climbed into the near band and fell
- * back without a hit (its rising edge before a hit is not one). A hit within
- * NEAR_REPEAT_US of that means the person had to repeat the phrase. */
+/* Near miss: the window mean climbed into the near band below the active cutoff
+ * (candidate or standalone) and fell back without a hit (its rising edge before
+ * a hit is not one). A hit within NEAR_REPEAT_US of that means the person had
+ * to repeat the phrase. */
 static bool s_near_open;
 static int64_t s_near_at_us;
 
@@ -575,8 +632,8 @@ static void track_near_miss(engine_t *e, bool hit, bool candidate, int64_t now)
 {
     if (!e->mww) return;
     const float peak = mww_take_peak_mean(e->mww);
-    const float cutoff = standalone_cutoff();
-    if (hit || candidate || cutoff <= 0.0f || cutoff >= 1.0f) {
+    const float cutoff = candidate ? candidate_cutoff() : standalone_cutoff();
+    if (hit || cutoff <= 0.0f || cutoff >= 1.0f) {
         s_near_open = false;
         return;
     }
@@ -619,7 +676,7 @@ static float cutoff_now(void)
 {
     const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
     if (barge_window() && local_bar > 0.0f) return local_bar;
-    return candidate_mode() ? k_phrases[s_phrase].candidate : standalone_cutoff();
+    return candidate_mode() ? candidate_cutoff() : standalone_cutoff();
 }
 
 /* Follow a changed server state or phrase in the running engine. Called from
@@ -641,7 +698,7 @@ static void apply_cutoff(engine_t *e)
     const bool candidate = !barge && candidate_mode();
     const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
     const float cutoff = barge && local_bar > 0.0f ? local_bar
-                       : candidate ? k_phrases[s_phrase].candidate : standalone_cutoff();
+                       : candidate ? candidate_cutoff() : standalone_cutoff();
     if (s_applied_cutoff == cutoff) return;
     s_applied_cutoff = cutoff;
     mww_set_cutoff(e->mww, cutoff);
@@ -866,9 +923,10 @@ static void log_summary(void)
              (double)base_cutoff(), s_threshold > 0.0f ? ", hand-set thr overrides" : "",
              (unsigned)s_stat_hits, (unsigned)s_stat_near, (unsigned)s_stat_verified,
              (unsigned)s_stat_rejected);
-    ESP_LOGI(TAG, "wake: two-stage: server verifies=%d candidate cutoff=%.3f "
+    ESP_LOGI(TAG, "wake: two-stage: server verifies=%d candidate cutoff=%.3f (base %.3f) "
              "candidates this hour=%u total=%u preroll=%u ms",
-             (int)net_ws_wake_verifies(), (double)k_phrases[s_phrase].candidate,
+             (int)net_ws_wake_verifies(), (double)candidate_cutoff(),
+             (double)k_phrases[s_phrase].candidate,
              (unsigned)s_cand_count, (unsigned)s_candidates,
              (unsigned)(s_preroll ? s_preroll_n * 20U : 0U));
 }
@@ -1173,6 +1231,10 @@ static void detector_task(void *arg)
         ++s_hits;
         ++s_stat_hits;
         int level = recent_peak_dbfs();
+        int floor = recent_noise_floor_dbfs();
+        int snr = level - floor;
+        if (snr < 0) snr = 0;
+        if (snr > 60) snr = 60;
         /* Two-stage wake word: whenever the server verifies (candidate_mode),
          * always nominate the candidate with its pre-roll so stage-2 verifies
          * the phrase (including unqualified models like hey_kubi and high-score
@@ -1185,11 +1247,16 @@ static void detector_task(void *arg)
             .preroll = candidate && s_preroll ? s_preroll : NULL,
             .preroll_frames = candidate && s_preroll ? s_preroll_n : 0,
             .silent = candidate && !barge,
+            .has_acoustic = true,
+            .peak_dbfs = (int8_t)level,
+            .snr_db = (int8_t)snr,
         };
         bool started = false;
-        if (e.mww && !candidate) {
+        bool after_near = false;
+        if (e.mww) {
             const int64_t t = esp_timer_get_time();
-            if (s_near_at_us && t - s_near_at_us <= NEAR_REPEAT_US) learn(EASE_LEARN_STEP);
+            after_near = s_near_at_us && t - s_near_at_us <= NEAR_REPEAT_US;
+            if (!candidate && after_near) learn(EASE_LEARN_STEP);
             s_near_at_us = 0;
         }
         if (!s_test && audio_observer_epoch_current(frame.mute_epoch)) {
@@ -1204,6 +1271,7 @@ static void detector_task(void *arg)
                 if (candidate) {
                     s_verdict_score = mean;
                     s_verdict_cutoff = standalone_cutoff();
+                    s_verdict_after_near = after_near;
                     s_verdict_open = true;
                     ++s_cand_count;
                     ++s_candidates;

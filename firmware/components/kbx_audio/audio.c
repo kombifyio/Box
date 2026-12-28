@@ -552,17 +552,31 @@ static void mic_near_speaker(bool near)
  * Default source is the SpeechKit 24 kHz wire contract (2x upsample).
  * CDC `KBX spkrate 16|24` offers an operator override. Direct I2S, not the
  * 12 KB USB speaker ring. */
-#define AGENT_RING_BYTES      (256 * 1024)
-/* Six 100 ms WebSocket chunks can still run dry on a delayed stream.
- * Keep one more chunk on coarse streams. EOF still releases short replies. */
-#define AGENT_PREBUFFER_MS    640U
-#define AGENT_CHUNK_SAMPLES   480            /* 30 ms @ 16 kHz / 20 ms @ 24 kHz */
-#define AGENT_CHUNK_BYTES     (AGENT_CHUNK_SAMPLES * (int)sizeof(int16_t))
-#define AGENT_UPSAMPLE_MAX    3
+#define AGENT_RING_BYTES        (256 * 1024)
+/* Adaptive startup jitter buffer: start low (180 ms) so replies begin fast on
+ * healthy Wi-Fi, grow by 120 ms on observed underruns (up to 640 ms), and step
+ * back down after consecutive clean replies. Advertised in start capabilities
+ * so the server's initial burst fills this prebuffer without pacing silence. */
+#define AGENT_PREBUFFER_MIN_MS  180U
+#define AGENT_PREBUFFER_STEP_MS 120U
+#define AGENT_PREBUFFER_MAX_MS  640U
+#define AGENT_CLEAN_REPLIES_DEC 3U
+#define AGENT_CHUNK_SAMPLES     480            /* 30 ms @ 16 kHz / 20 ms @ 24 kHz */
+#define AGENT_CHUNK_BYTES       (AGENT_CHUNK_SAMPLES * (int)sizeof(int16_t))
+#define AGENT_UPSAMPLE_MAX      3
+
+static uint32_t s_agent_prebuffer_ms = AGENT_PREBUFFER_MIN_MS;
+static uint32_t s_agent_clean_replies;
+
+uint32_t audio_play_agent_prebuffer_ms(void)
+{
+    return __atomic_load_n(&s_agent_prebuffer_ms, __ATOMIC_RELAXED);
+}
 
 static size_t agent_prebuffer_bytes(uint32_t hz)
 {
-    return (hz / 1000U) * sizeof(int16_t) * AGENT_PREBUFFER_MS;
+    const uint32_t ms = __atomic_load_n(&s_agent_prebuffer_ms, __ATOMIC_RELAXED);
+    return (hz / 1000U) * sizeof(int16_t) * ms;
 }
 
 static void agent_spk_task(void *arg)
@@ -572,6 +586,7 @@ static void agent_spk_task(void *arg)
     static int16_t stereo[AGENT_CHUNK_SAMPLES * AGENT_UPSAMPLE_MAX * 2];
     int16_t prev = 0;
     bool draining = false;
+    bool reply_underrun = false;
     int underruns = 0;
     uint32_t epoch = 0;
     for (;;) {
@@ -581,6 +596,7 @@ static void agent_spk_task(void *arg)
             epoch = current;
             draining = false;
             s_agent_draining = false;
+            reply_underrun = false;
             underruns = 0;
             prev = 0;
         }
@@ -590,6 +606,7 @@ static void agent_spk_task(void *arg)
             if (waiting >= agent_prebuffer_bytes(s_agent_src_hz) || (s_agent_complete && waiting > 0)) {
                 draining = true;
                 s_agent_draining = true;
+                reply_underrun = false;
                 underruns = 0;
                 prev = 0;
                 xSemaphoreGive(s_agent_lock);
@@ -617,13 +634,36 @@ static void agent_spk_task(void *arg)
             if (complete) {
                 /* EOF after the last I2S write is normal, including an answer
                  * too short to reach the initial jitter prebuffer. */
+                if (!reply_underrun) {
+                    uint32_t cur_ms = __atomic_load_n(&s_agent_prebuffer_ms, __ATOMIC_RELAXED);
+                    if (cur_ms > AGENT_PREBUFFER_MIN_MS && ++s_agent_clean_replies >= AGENT_CLEAN_REPLIES_DEC) {
+                        uint32_t next_ms = cur_ms > AGENT_PREBUFFER_MIN_MS + (AGENT_PREBUFFER_STEP_MS / 2U)
+                            ? cur_ms - (AGENT_PREBUFFER_STEP_MS / 2U) : AGENT_PREBUFFER_MIN_MS;
+                        __atomic_store_n(&s_agent_prebuffer_ms, next_ms, __ATOMIC_RELAXED);
+                        s_agent_clean_replies = 0;
+                        ESP_LOGI(TAG, "agent prebuffer eased %u -> %u ms", (unsigned)cur_ms, (unsigned)next_ms);
+                    }
+                }
                 draining = false;
                 s_agent_draining = false;
+                reply_underrun = false;
                 underruns = 0;
                 prev = 0;
             } else {
                 underruns++;
                 s_agent_underruns++;
+                if (!reply_underrun) {
+                    reply_underrun = true;
+                    s_agent_clean_replies = 0;
+                    uint32_t cur_ms = __atomic_load_n(&s_agent_prebuffer_ms, __ATOMIC_RELAXED);
+                    if (cur_ms < AGENT_PREBUFFER_MAX_MS) {
+                        uint32_t next_ms = cur_ms + AGENT_PREBUFFER_STEP_MS;
+                        if (next_ms > AGENT_PREBUFFER_MAX_MS) next_ms = AGENT_PREBUFFER_MAX_MS;
+                        __atomic_store_n(&s_agent_prebuffer_ms, next_ms, __ATOMIC_RELAXED);
+                        ESP_LOGI(TAG, "agent prebuffer raised %u -> %u ms after underrun",
+                                 (unsigned)cur_ms, (unsigned)next_ms);
+                    }
+                }
                 if (underruns == 1 || (underruns % 8) == 0) {
                     ESP_LOGW(TAG, "agent underrun n=%d src=%u", underruns,
                              (unsigned)s_agent_src_hz);

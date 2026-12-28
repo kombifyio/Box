@@ -668,6 +668,9 @@ static volatile bool s_wake_silent;
 static char s_wake_phrase[NET_WS_WAKE_PHRASE_MAX];
 static uint16_t s_wake_score_milli;
 static uint16_t s_wake_preroll_ms;
+static int8_t s_wake_peak_dbfs;
+static int8_t s_wake_snr_db;
+static bool s_wake_has_acoustic;
 static bool s_wake_rejected;
 static bool s_wake_verified;
 static int64_t s_wake_t0_us;
@@ -1980,10 +1983,12 @@ static void handle_ws_text(const char *buf, size_t length)
             }
         } else if (strcmp(type, "wake_verified") == 0) {
             /* The turn goes on. "matched" says whether the phrase was really
-             * there; only that teaches the detector (an older server omits it). */
+             * there; when the verifier failed open (matched=false), ignore the
+             * verdict for adaptive learning instead of penalizing sensitivity. */
             s_wake_verified = true;
             confirm_wake_locked();
-            wakeword_note_verdict(!cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "matched")));
+            const bool matched = !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "matched"));
+            wakeword_note_verdict(matched ? WAKE_VERDICT_MATCHED : WAKE_VERDICT_IGNORED);
             ESP_LOGI(TAG, "wake candidate verified by the server: %d ms after the hit",
                      (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
         } else if (strcmp(type, "wake_rejected") == 0) {
@@ -1999,9 +2004,13 @@ static void handle_ws_text(const char *buf, size_t length)
                 s_restart_kind = KBX_VOICE_ERR_NONE;
                 strlcpy(s_restart_why, "wake_tapped", sizeof(s_restart_why));
             }
-            wakeword_note_verdict(false);
-            ESP_LOGI(TAG, "wake candidate rejected by the server: %d ms after the hit",
-                     (int)((esp_timer_get_time() - s_wake_t0_us) / 1000));
+            const cJSON *jreason = cJSON_GetObjectItemCaseSensitive(root, "reason");
+            const bool arbitrated = cJSON_IsString(jreason) &&
+                strcmp(jreason->valuestring, "arbitrated_to_closer_device") == 0;
+            wakeword_note_verdict(arbitrated ? WAKE_VERDICT_IGNORED : WAKE_VERDICT_REJECTED_ACOUSTIC);
+            ESP_LOGI(TAG, "wake candidate rejected by the server: %d ms after the hit%s",
+                     (int)((esp_timer_get_time() - s_wake_t0_us) / 1000),
+                     arbitrated ? " (arbitrated to closer device)" : "");
         } else if (strcmp(type, "error") == 0) {
             const cJSON *jc = cJSON_GetObjectItemCaseSensitive(root, "code");
             const char *code = cJSON_IsString(jc) ? jc->valuestring : "server_error";
@@ -2317,21 +2326,34 @@ static int build_start_locked(char *start_frame, size_t capacity)
      * transcribes the pre-roll the device just sent and matches the phrase
      * before it connects a provider (voiceagent wake_verify.go). Only the
      * phrase id and the detector score leave the device, no audio here. */
-    char wake_block[160];
+    char wake_block[192];
     wake_block[0] = '\0';
     if (s_wake_turn && s_wake_phrase[0]) {
-        const uint32_t mic_vu = audio_mic_level();
-        const double rms_db = mic_vu > 0U ? 20.0 * log10((double)mic_vu / 100.0) : -60.0;
-        snprintf(wake_block, sizeof(wake_block),
-            ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u,\"rms_db\":%.1f%s}",
-            s_wake_phrase, (double)s_wake_score_milli / 1000.0, (unsigned)s_wake_preroll_ms,
-            rms_db, s_wake_silent ? ",\"silent\":true" : "");
+        if (s_wake_has_acoustic) {
+            snprintf(wake_block, sizeof(wake_block),
+                ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u,\"rms_db\":%.1f,\"snr_db\":%.1f%s}",
+                s_wake_phrase, (double)s_wake_score_milli / 1000.0, (unsigned)s_wake_preroll_ms,
+                (double)s_wake_peak_dbfs, (double)s_wake_snr_db,
+                s_wake_silent ? ",\"silent\":true" : "");
+        } else {
+            const uint32_t mic_vu = audio_mic_level();
+            const double rms_db = mic_vu > 0U ? 20.0 * log10((double)mic_vu / 100.0) : -60.0;
+            snprintf(wake_block, sizeof(wake_block),
+                ",\"wake\":{\"phrase\":\"%s\",\"score\":%.3f,\"preroll_ms\":%u,\"rms_db\":%.1f%s}",
+                s_wake_phrase, (double)s_wake_score_milli / 1000.0, (unsigned)s_wake_preroll_ms,
+                rms_db, s_wake_silent ? ",\"silent\":true" : "");
+        }
     }
     ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s)", loc,
              voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
              wakeword_phrase_id(wakeword_get_phrase()));
-    const char *caps_block =
-        ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},\"duplex\":\"full_energy\",\"actions\":[\"timer\",\"volume\",\"mute\"],\"max_local_timers\":8}";
+    char caps_block[320];
+    snprintf(caps_block, sizeof(caps_block),
+        ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},"
+        "\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},"
+        "\"duplex\":\"full_energy\",\"actions\":[\"timer\",\"volume\",\"mute\"],"
+        "\"max_local_timers\":8,\"playout_prebuffer_ms\":%u}",
+        (unsigned)audio_play_agent_prebuffer_ms());
     if (s_session_agent) { /* only ever set for a Cloud session (bench mock aside) */
         /* No media provider: the server takes the voice model the account
          * (or this device) chose for the bound Companion. The Aura voice is
@@ -3694,6 +3716,9 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     s_wake_phrase[0] = '\0';
     s_wake_score_milli = 0;
     s_wake_preroll_ms = 0;
+    s_wake_peak_dbfs = -99;
+    s_wake_snr_db = 0;
+    s_wake_has_acoustic = false;
     s_wake_t0_us = tap;
     /* The wakeword shortcut of this phrase (ai-platform-ojx2): the assistant
      * target it may reach and the entry mode it starts. The binding names a
@@ -3713,6 +3738,11 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
         }
         float score = wake->score > 0.0f ? wake->score : 0.0f;
         s_wake_score_milli = (uint16_t)(score > 1.0f ? 1000 : (score * 1000.0f + 0.5f));
+        s_wake_has_acoustic = wake->has_acoustic;
+        if (wake->has_acoustic) {
+            s_wake_peak_dbfs = wake->peak_dbfs;
+            s_wake_snr_db = wake->snr_db;
+        }
         size_t frames = wake->preroll_frames;
         if (frames > KBX_VOICE_BUFFER_FRAMES) frames = KBX_VOICE_BUFFER_FRAMES;
         if (wake->preroll && frames) {

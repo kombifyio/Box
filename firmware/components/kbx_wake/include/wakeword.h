@@ -71,8 +71,14 @@ void wakeword_set_adaptive(bool adaptive);
 /* Check-in values; the counters are a copy refreshed at most every 10 minutes
  * so the reported body does not change at every hit. */
 void wakeword_get_sensitivity(wakeword_sensitivity_t *out);
+typedef enum {
+    WAKE_VERDICT_MATCHED = 0,       /* server verified the phrase acoustically */
+    WAKE_VERDICT_REJECTED_ACOUSTIC, /* server transcribed audio and rejected the phrase */
+    WAKE_VERDICT_IGNORED,           /* verifier unavailable (fail-open) or lost arbitration; do not learn */
+} wake_verdict_t;
+
 /* The server's verdict on the last candidate (wake_verified / wake_rejected). */
-void wakeword_note_verdict(bool verified);
+void wakeword_note_verdict(wake_verdict_t verdict);
 /* Nonblocking; persistence and model load run on the detector task. */
 esp_err_t wakeword_set_enabled(bool enabled);
 void wakeword_set_test_mode(bool on);
