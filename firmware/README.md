@@ -126,7 +126,12 @@ their values from `components/kbx_ui/ui_theme.h`:
   (`KBX_REPLY_FONT_PX`, stepping down to the 20 and 16 px locale faces when a
   long sentence needs it; `KBX_REPLY_FONT_FALLBACK_PX` is the locale face for
   scripts without a 28 px set). Round: a centred label over the orb; RLCD: the
-  existing chat bubble (user solid, agent outlined).
+  existing chat bubble (user solid, agent outlined). A Chinese sentence always uses
+  the 20 px face, the only one with free text (see "Display language"); the round
+  panel holds about 40 characters of it, a longer sentence ends with an ellipsis.
+  A sentence with a letter the face lacks is not shown, because it would say
+  something else: the orb stays in front and the answer is heard. These rules are
+  `components/kbx_ui/caption.c`, the same on every board.
 
 ## Display design (classic or watch)
 
@@ -212,26 +217,33 @@ Windows > Sound: recording and playback device **"kombify box"**. The display ri
 ## Display language (i18n)
 
 All customer-visible display text is a message ID resolved by `i18n_str()`
-(`components/kbx_core/include/i18n.h`). Supported: **en** (default), **de**, **es**, **zh-Hans**,
+(`components/kbx_core/include/i18n.h`). Supported: **en** (default), **de**, **es**, **fr**, **zh-Hans**,
 **ar**. Set with `KBX locale <tag>` over the USB CDC channel (`KBX locale?`
 reports it), or push an optional `locale` field in the session-create response;
-the tag is stored in NVS (`kbx_ui/locale`) and applied live.
+the tag is stored in NVS (`kbx_ui/locale`) and applied live. The C6 firmware uses
+the same module, texts and fonts; there the command is `KBX lang <tag>`.
 
-- Source of truth: `i18n/messages.json` (en, de du, es tu, zh-Hans, ar MSA, hi).
+- Source of truth: `i18n/messages.json` (en, de du, es tu, fr vous, zh-Hans, ar MSA, hi).
   Regenerate the C table with `node firmware/i18n/gen.mjs`, and the LVGL font
   subsets with `node firmware/i18n/gen.mjs --fonts` (pins and runs
-  `lv_font_conv` with `--symbols` for exactly the glyphs the strings use;
-  the commands are printed). Commit the generated `components/kbx_core/` i18n files and
+  `lv_font_conv` with `--symbols` for exactly the glyphs the strings use, and
+  for `kbx_zh_20` the characters of a spoken sentence; the commands are printed).
+  Commit the generated `components/kbx_core/` i18n files and
   `components/kbx_ui/assets/fonts/kbx_*.c`.
 - Fonts: Montserrat plus accented letters (de/es), Noto Sans SC subset (zh),
-  Noto Sans Arabic presentation forms (ar). LVGL Arabic shaping and BiDi are
+  Noto Sans Arabic presentation forms (ar). `kbx_zh_20` also draws what the person
+  said and what the assistant answers: it has the 6763 characters of GB 2312, some
+  newer everyday words and given names, and takes accented Latin letters from
+  `kbx_lat_20`. It is stored with 2 bits per pixel, which looks like the 4 bits of
+  the other faces and takes half the space. LVGL Arabic shaping and BiDi are
   enabled in `sdkconfig.defaults`; Arabic labels use an RTL base direction.
 - **Hindi (hi) limitation:** LVGL's text engine cannot shape Devanagari
   (no conjuncts, no pre-base i-matra reordering). `hi` is accepted and
   stored, but the display renders English. Proper Hindi needs a shaping engine
   (HarfBuzz via FreeType) that does not fit this device's RAM budget.
-- Flash cost: about 44 KB of the 6 MB OTA slot (fonts ~35 KB, tables ~1.5 KB,
-  code + BiDi/Arabic shaping the rest).
+- Flash cost: about 860 KB, nearly all of it fonts (Chinese 755 KB, of which
+  `kbx_zh_20` 685 KB, Arabic 60 KB, accented Latin 28 KB). The image of the 1.85C is
+  4.88 MB of its 6 MB slot.
 
 The host UI preview compiles the real LAN-pair overlay (`ui_lan_pair.c`) alongside
 the other UI sources; its host fixture supplies the disconnected pairing status.

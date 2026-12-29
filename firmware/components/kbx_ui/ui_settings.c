@@ -70,7 +70,7 @@ static const struct { uint8_t row, kind; uint8_t name; } MAIN[] = {
 _Static_assert(I18N__COUNT <= 256, "MAIN keeps names in a byte");
 
 static const i18n_locale_t LOCALES[] = {
-    I18N_LOCALE_EN, I18N_LOCALE_DE, I18N_LOCALE_ES, I18N_LOCALE_ZH_HANS, I18N_LOCALE_AR,
+    I18N_LOCALE_EN, I18N_LOCALE_DE, I18N_LOCALE_ES, I18N_LOCALE_FR, I18N_LOCALE_ZH_HANS, I18N_LOCALE_AR,
 };
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 

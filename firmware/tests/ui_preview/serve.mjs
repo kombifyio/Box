@@ -4,7 +4,7 @@
 //
 //   node firmware/tests/ui_preview/serve.mjs    ->  http://127.0.0.1:5399/            every screen
 //                                                   http://127.0.0.1:5399/settings    one screen on every board
-//   ?lang=de|en|es|zh-Hans|ar     ?design=classic|watch (default: what each board ships with)
+//   ?lang=de|en|es|fr|zh-Hans|ar     ?design=classic|watch (default: what each board ships with)
 //
 // The start fetches LVGL at the commit of its release and builds the preview into ~/.cache/kombify; a change to the
 // sources needs a new start. Compiler: CC, else cc, else zig, which mise installs (Windows has no cc).
@@ -19,10 +19,10 @@ const here = import.meta.dirname;
 const windows = process.platform === "win32";
 const LVGL = { version: "9.3.0", commit: "c033a98afddd65aaafeebea625382a94020fe4a7" };   // dependencies.lock names the version
 const ZIG = "zig@0.15.2";
-const LANGS = ["en", "de", "es", "zh-Hans", "ar"];
+const LANGS = ["en", "de", "es", "fr", "zh-Hans", "ar"];
 const BOARDS = [
   { name: "Round 1.85C", program: "preview", width: 360, design: "classic", panel: { classic: "360x360rt", watch: "360x360rtw" }, langs: LANGS },
-  { name: "C6 AMOLED", program: "preview-c6", width: 368, design: "watch", panel: { classic: "368x448t", watch: "368x448tw" }, langs: ["en", "de"] },
+  { name: "C6 AMOLED", program: "preview-c6", width: 368, design: "watch", panel: { classic: "368x448t", watch: "368x448tw" }, langs: LANGS },
   { name: "RLCD 4.2", program: "preview", width: 400, design: "classic", panel: { classic: "400x300mh", watch: "400x300mhw" }, langs: LANGS, touch: false },
 ];
 

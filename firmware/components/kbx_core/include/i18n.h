@@ -10,11 +10,11 @@
  *   - session-create JSON: optional "locale" field, applied on every
  *                          successful session start (net_ws.c)
  * Default is English. Tags are BCP 47 style and case-insensitive: en, de, es,
- * zh-Hans (also zh, zh-CN, zh-SG), ar, hi (region subtags are ignored).
+ * fr, zh-Hans (also zh, zh-CN, zh-SG), ar, hi (region subtags are ignored).
  * Unsupported languages resolve to English.
  *
  * Rendering per locale:
- *   en/de/es  Montserrat (LVGL built-in) plus a small accented-letter subset.
+ *   en/de/es/fr  Montserrat (LVGL built-in) plus a small accented-letter subset.
  *   zh-Hans   Noto Sans SC subset generated for exactly the strings in use.
  *   ar        Noto Sans Arabic presentation forms; LVGL Arabic/Persian
  *             shaping (LV_USE_ARABIC_PERSIAN_CHARS) and BiDi (LV_USE_BIDI).
@@ -39,9 +39,11 @@ typedef enum {
     I18N_LOCALE_EN = 0,
     I18N_LOCALE_DE,
     I18N_LOCALE_ES,
+    I18N_LOCALE_FR,
     I18N_LOCALE_ZH_HANS,
     I18N_LOCALE_AR,
     I18N_LOCALE_HI,        /* requested only; rendered as English */
+    I18N_LOCALE__COUNT
 } i18n_locale_t;
 
 /* UI 2 type ramp: 14 small, 16 body and pills, 18 captions and titles, 20 the
@@ -66,6 +68,11 @@ esp_err_t i18n_set_locale_tag(const char *tag);
 i18n_locale_t i18n_locale(void);
 i18n_locale_t i18n_requested_locale(void);
 const char *i18n_locale_tag(i18n_locale_t locale);
+
+/* BCP-47 speech locale for the start frame of a voice session. The server
+ * defaults to en, so German speech was transcribed as English. Uses the
+ * requested language (hi speaks Hindi although the display shows English). */
+const char *i18n_speech_locale(void);
 
 /* Localised string; never NULL (falls back to English). */
 const char *i18n_str(i18n_id_t id);

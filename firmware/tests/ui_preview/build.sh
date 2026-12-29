@@ -41,7 +41,7 @@ for s in "${srcs[@]}"; do [ -f "$out/obj/lvgl/${s//\//_}.o" ] || missing+=("$s")
   o="$0/obj/lvgl/$(echo {} | tr / _)"
   '"$CC"' '"${flags[*]}"' -c "$1/{}" -o "$o.tmp" && mv "$o.tmp" "$o.o"' "$out" "$lvgl"
 
-ui=(kbx_ui/ui_scene.c kbx_ui/ui_overlays.c kbx_ui/ui_settings.c kbx_ui/ui_list.c kbx_ui/ui_lan_pair.c kbx_ui/ui_style.c kbx_ui/aura_orb.c kbx_ui/display_profile.c
+ui=(kbx_ui/ui_scene.c kbx_ui/caption.c kbx_ui/ui_overlays.c kbx_ui/ui_settings.c kbx_ui/ui_list.c kbx_ui/ui_lan_pair.c kbx_ui/ui_style.c kbx_ui/aura_orb.c kbx_ui/display_profile.c
     kbx_ui/ui_rim.c kbx_ui/ui_home.c kbx_ui/ui_status.c
     kbx_core/i18n.c kbx_core/i18n_table.c
     kbx_ui/assets/kombify_rosette_104.c kbx_ui/assets/kombify_rosette_124.c kbx_ui/assets/kombify_rosette_186.c
@@ -64,8 +64,8 @@ if [ -f "$c6/c6_ui.c" ]; then
   for s in "$c6/c6_ui.c" "$here/preview.c" "$fw/components/kbx_ui/assets/kbx_orb_glow.c"; do
     $CC "${flags[@]}" "${uiflags[@]}" -DKBX_PREVIEW_C6 -I"$c6" -I"$fw/components/kbx_ui" -c "$s" -o "$out/obj/c6-$(basename "$s" .c).o"
   done
-  $CC -o "$out/preview-c6$ext" "$out"/obj/c6-*.o "$out"/obj/ui/kbx_core_i18n_table.c.o "$out"/obj/ui/kbx_ui_{ui_list,display_profile}.c.o \
-    "$out"/obj/ui/kbx_ui_assets_kombify_rosette_{104,186}.c.o "$out"/obj/ui/kbx_ui_assets_fonts_kbx_lat_{16,20,28}.c.o \
+  $CC -o "$out/preview-c6$ext" "$out"/obj/c6-*.o "$out"/obj/ui/kbx_core_i18n{,_table}.c.o "$out"/obj/ui/kbx_ui_{caption,ui_list,display_profile}.c.o \
+    "$out"/obj/ui/kbx_ui_assets_kombify_rosette_{104,186}.c.o "$out"/obj/ui/kbx_ui_assets_fonts_kbx_{lat,zh,ar}_*.c.o \
     @"$out/obj/lvgl.rsp" -lm
 fi
 

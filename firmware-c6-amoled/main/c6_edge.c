@@ -17,6 +17,7 @@
 #include "c6_audio.h"
 #include "c6_voice.h"
 #include "c6_wake.h"
+#include "i18n.h"
 #include "net_wifi.h"
 #include "wifi_handover.h"
 
@@ -48,7 +49,7 @@ typedef struct {
     int volume;
     int wake;            /* c6_wake_phrase_t */
     int followups;
-    char locale[3];      /* "de" or "en" */
+    int locale;          /* i18n_locale_t: the requested language */
     int design;          /* kbx_design_t: the stored display design */
 } local_t;
 
@@ -220,14 +221,14 @@ static void local_now(local_t *l)
     l->volume = c6_audio_volume();
     l->wake = (int)c6_wake_phrase();
     l->followups = (int)c6_voice_max_followups();
-    strlcpy(l->locale, strncmp(c6_voice_locale(), "de", 2) == 0 ? "de" : "en", sizeof(l->locale));
+    l->locale = (int)i18n_requested_locale();
     l->design = (int)kbx_design_stored();
 }
 
 static bool local_differs(const local_t *a, const local_t *b)
 {
     return a->volume != b->volume || a->wake != b->wake || a->followups != b->followups ||
-           strcmp(a->locale, b->locale) != 0 || a->design != b->design;
+           a->locale != b->locale || a->design != b->design;
 }
 
 static void persist(void)
@@ -288,19 +289,26 @@ static void local_watch(int64_t now)
 
 /* ── JSON bodies ─────────────────────────────────────────────────────── */
 
+/* Every language is taken: the box hears and speaks it. The screen shows what
+ * its fonts can draw and English otherwise (i18n.h). */
 static size_t reported_body(char *out, size_t cap)
 {
     local_t l;
     local_now(&l);
+    char locales[64] = "";
+    for (int i = 0; i < I18N_LOCALE__COUNT; i++) {
+        const size_t at = strlen(locales);
+        snprintf(locales + at, sizeof(locales) - at, "%s\"%s\"", i ? "," : "", i18n_locale_tag((i18n_locale_t)i));
+    }
     int n = snprintf(out, cap,
                      "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"phrase\":\"%s\",\"phrases\":[\"%s\",\"%s\",\"%s\",\"%s\"]},"
                      "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\","
-                     "\"locales\":[\"de\",\"en\"],\"display\":{\"design\":\"%s\",\"designs\":[\"classic\",\"watch\"]},"
+                     "\"locales\":[%s],\"display\":{\"design\":\"%s\",\"designs\":[\"classic\",\"watch\"]},"
                      "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"assist.max_followups\",\"audio.volume\",\"locale\","
                      "\"display.design\"]}",
                      l.wake >= 0 ? "true" : "false", c6_wake_listening() ? "true" : "false",
                      l.wake >= 0 ? PHRASE_ID[l.wake] : PHRASE_ID[C6_WAKE_HEY_JARVIS], PHRASE_ID[0], PHRASE_ID[1],
-                     PHRASE_ID[2], PHRASE_ID[3], l.followups, l.volume, l.locale,
+                     PHRASE_ID[2], PHRASE_ID[3], l.followups, l.volume, i18n_locale_tag((i18n_locale_t)l.locale), locales,
                      kbx_design_id((kbx_design_t)l.design));
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
@@ -354,7 +362,7 @@ static bool build_writeback(void)
                      "{\"schema\":\"" SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\"},"
                      "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\"%s%s%s}",
                      l.wake >= 0 ? "true" : "false", PHRASE_ID[l.wake >= 0 ? l.wake : C6_WAKE_HEY_JARVIS],
-                     l.followups, l.volume, l.locale,
+                     l.followups, l.volume, i18n_locale_tag((i18n_locale_t)l.locale),
                      kbx_design_chosen() ? ",\"display\":{\"design\":\"" : "",
                      kbx_design_chosen() ? kbx_design_id((kbx_design_t)l.design) : "",
                      kbx_design_chosen() ? "\"}" : "");
@@ -368,6 +376,13 @@ typedef enum { APPLIED, CURRENT, STALE, REJECTED } outcome_t;
 static bool whole(const cJSON *v, double max)
 {
     return cJSON_IsNumber(v) && v->valuedouble >= 0.0 && v->valuedouble <= max && v->valuedouble == (double)(uint32_t)v->valuedouble;
+}
+
+static bool locale_known(const cJSON *v)
+{
+    for (int i = 0; cJSON_IsString(v) && i < I18N_LOCALE__COUNT; i++)
+        if (!strcmp(v->valuestring, i18n_locale_tag((i18n_locale_t)i))) return true;
+    return false;
 }
 
 /* Validates the members the C6 has; every other member is ignored. */
@@ -411,8 +426,7 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     else if (phrase && phrase_idx < 0) *reason = "wake.phrase";
     else if (mf && !whole(mf, 3.0)) *reason = "assist.max_followups";
     else if (vol && !whole(vol, 100.0)) *reason = "audio.volume";
-    else if (locale && (!cJSON_IsString(locale) || (strcmp(locale->valuestring, "de") && strcmp(locale->valuestring, "en"))))
-        *reason = "locale";
+    else if (locale && !locale_known(locale)) *reason = "locale";
     else if (display && !cJSON_IsObject(display)) *reason = "display";
     else if (dsg && (!cJSON_IsString(dsg) || !kbx_design_from_id(dsg->valuestring, &design))) *reason = "display.design";
     if (*reason) goto done;
@@ -435,7 +449,7 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     }
     if (mf && c6_voice_max_followups() != (unsigned)mf->valuedouble) c6_voice_set_max_followups((unsigned)mf->valuedouble);
     if (vol && (unsigned)c6_audio_volume() != (unsigned)vol->valuedouble) c6_audio_set_volume((int)vol->valuedouble);
-    if (locale) c6_voice_set_locale(!strcmp(locale->valuestring, "de") ? "de-DE" : "en-US");
+    if (locale) (void)i18n_set_locale_tag(locale->valuestring);
     /* The screen is built once at start: the choice is stored and the UI
      * timer restarts the box into it when it is idle (c6_ui.c). */
     if (dsg && (kbx_design_stored() != design || !kbx_design_chosen())) (void)kbx_design_set(design);

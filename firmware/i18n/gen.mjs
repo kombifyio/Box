@@ -11,6 +11,7 @@
 // exactly the lv_font_conv commands printed to stdout. Only the glyphs the
 // strings need are embedded (--symbols), so adding or changing a translation
 // means: edit messages.json, rerun with --fonts, commit the generated files.
+// kbx_zh_20 is the exception: it also draws what was said, see zhSpoken.
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -30,6 +31,7 @@ const DEVICE = [
   ["EN", "en"],
   ["DE", "de"],
   ["ES", "es"],
+  ["FR", "fr"],
   ["ZH_HANS", "zh-Hans"],
   ["AR", "ar"],
 ];
@@ -40,10 +42,10 @@ for (const id of ids) {
       throw new Error(`${id}: missing ${loc}`);
     }
   }
-  const pcts = (s) => (s.match(/%d/g) || []).length;
+  const pcts = (s) => (s.match(/%[ds]/g) || []).join("");
   for (const loc of src.locales) {
     if (pcts(src.messages[id][loc]) !== pcts(src.messages[id].en)) {
-      throw new Error(`${id}: %d count differs in ${loc}`);
+      throw new Error(`${id}: %d or %s differs in ${loc}`);
     }
   }
 }
@@ -58,7 +60,7 @@ writeFileSync(
     "\n    I18N__COUNT\n} i18n_id_t;\n",
 );
 
-const cstr = (s) => JSON.stringify(s); // JSON escapes are valid C escapes for our strings (no control chars)
+const cstr = (s) => JSON.stringify(s); // JSON escapes are valid C escapes for our strings (\n is their only control char)
 let table = banner + '#include "i18n.h"\n\n';
 for (const [sym, loc] of DEVICE) {
   table += `const char *const kbx_i18n_${sym}[I18N__COUNT] = {\n`;
@@ -74,12 +76,12 @@ if (!process.argv.includes("--fonts")) process.exit(0);
 
 const chars = (loc) => new Set(ids.map((id) => src.messages[id][loc]).join(""));
 const nonAscii = (set) => [...set].filter((c) => c.codePointAt(0) > 0x7f);
-// Always cover the full de/es letter set so a new translation rarely needs a font change.
+// Always cover the full de/es/fr letter set so a new translation rarely needs a font change.
 // A spoken answer is free text, not only these strings: it also carries the Latin-1
 // letters of names and loans, typographic dashes, quotes, the ellipsis and the common
 // signs, and a missing glyph is drawn as an empty box. So the Latin face covers all of
-// Latin-1 and these signs. The scene also drops a glyph no face has (ui_scene.c
-// caption_sanitize), so a rare character leaves a gap, never a box.
+// Latin-1 and these signs. The scene also drops a sign no face has and hides a sentence
+// that would lose a letter (kbx_ui/caption.c), so nothing is ever drawn as a box.
 const LATIN_TEXT =
   "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÑÒÓÔÕÖØÙÚÛÜÝßàáâãäåæçèéêëìíîïñòóôõöøùúûüýÿŒœ" +
   "¿¡«»°±·×÷½¼¾€£–—‐‑‘’‚“”„‹›•…™©®";
@@ -88,11 +90,33 @@ const latin = new Set([
   ...LATIN_TEXT,
   ...nonAscii(chars("de")),
   ...nonAscii(chars("es")),
+  ...nonAscii(chars("fr")),
 ]);
-// zh: the screens' own characters plus the CJK and typographic punctuation of an answer.
-// Other Han characters of a free answer are NOT in the subset (a full set is about a
-// megabyte per size); they are dropped, not drawn as boxes.
+// zh: the screens' own characters plus the CJK and typographic punctuation.
 const zh = new Set([...nonAscii(chars("zh-Hans")), ..."，。、！？：；（）《》【】「」『』“”‘’—…·～％"]);
+// The 20 px face also draws the sentence in front of the orb, which is free text, and a
+// sentence with one missing character is not shown at all. So it has all 6763 Chinese
+// characters of GB 2312 (rows 16 to 87 of the standard), the everyday words and given names
+// that are newer than that standard, and the full-width forms.
+// At 20 px that is about 680 KB with 2 bits per pixel. The 3755 characters of level 1 alone
+// would cost more with 4 bits (715 KB) and lack 嗯, 呃 and 浏; all of them with 4 bits
+// exceed LVGL's 1 MB limit for one font. Compression would save 100 KB of flash and cost a
+// decoding step for each glyph at each redraw, so the bitmaps stay plain.
+const gb2312 = [];
+for (let row = 16; row <= 87; row++) {
+  for (let cell = 1; cell <= 94; cell++) {
+    const c = new TextDecoder("gb18030").decode(Uint8Array.of(0xa0 + row, 0xa0 + cell));
+    if (/^\p{Script=Han}$/u.test(c)) gb2312.push(c);
+  }
+}
+if (gb2312.length !== 6763) throw new Error(`GB 2312 has 6763 Chinese characters, this Node.js decodes ${gb2312.length}`);
+const zhSpoken = new Set([
+  ...zh,
+  ...gb2312,
+  ..."啰瞭囧嘚焗粿椪嗞镕喆堃犇垚玥璟珺芃翀赟烜婳祎昇瑄彧燚翯旻昉晞祐袆珮晧淏湉",
+  ..."〇〈〉〔〕℃￥",
+  ...Array.from({ length: 0x5e }, (_, i) => String.fromCodePoint(0xff01 + i)),
+]);
 const sym = (set) => [...set].sort((a, b) => a.codePointAt(0) - b.codePointAt(0)).join("");
 
 const work = mkdtempSync(join(tmpdir(), "kbx-fonts-"));
@@ -126,6 +150,8 @@ const faces = {
 // 16 body/pills, 18 captions and titles, 20 the error line. 4 bpp, kerning kept,
 // rendered at size (labels are never scaled). ASCII and LV_SYMBOL glyphs come
 // from LVGL's built-in Montserrat of the same size (sdkconfig.defaults).
+// kbx_zh_20 falls back to it through kbx_lat_20: a spoken sentence also names people
+// and places with accents.
 const RAMP = [14, 16, 18, 20];
 const outDir = join(uiDir, "assets", "fonts");
 mkdirSync(outDir, { recursive: true });
@@ -134,20 +160,21 @@ for (const size of RAMP) {
   for (const [name, f] of Object.entries(faces)) {
     if (!existsSync(f.ttf)) throw new Error(`missing font file ${f.ttf}`);
     const out = join(outDir, `kbx_${name}_${size}.c`);
+    const spoken = name === "zh" && size === 20;
     const args = [
       conv,
       "--font",
       f.ttf,
-      ...f.select,
+      ...(spoken ? ["--symbols", sym(zhSpoken)] : f.select),
       "--size",
       String(size),
       "--bpp",
-      "4",
+      spoken ? "2" : "4",
       "--no-compress",
       "--format",
       "lvgl",
       "--lv-fallback",
-      `lv_font_montserrat_${size}`,
+      spoken ? "kbx_lat_20" : `lv_font_montserrat_${size}`,
       "--lv-font-name",
       `kbx_${name}_${size}`,
       "-o",
@@ -157,13 +184,17 @@ for (const size of RAMP) {
     const r = spawnSync(process.execPath, args, { stdio: "inherit" });
     if (r.status !== 0) process.exit(r.status ?? 1);
     // LVGL include shortcut on the ESP-IDF include path.
-    const body = readFileSync(out, "utf8");
+    let body = readFileSync(out, "utf8").replace(/\r\n/g, "\n");
+    if (spoken) {
+      // One line of decimal bytes per glyph, which halves a file of several megabytes.
+      body = body.replace(/(glyph_bitmap\[\] = \{\n)([\s\S]*?)(\n\};)/, (_, head, bytes, tail) =>
+        head + bytes.split(/\n*^ *\/\* U\+.*\*\/\n/m).filter((g) => g.trim())
+          .map((g) => g.match(/0x[0-9a-f]+/g).map(Number).join(",")).join(",\n") + tail);
+    }
     writeFileSync(
       out,
       "#define LV_LVGL_H_INCLUDE_SIMPLE 1\n" +
-        body
-          .replace(/\r\n/g, "\n")
-          .replace(/^ \* Opts: .*$/m, ` * Opts: see firmware/i18n/gen.mjs (kbx_${name}_${size})`),
+        body.replace(/^ \* Opts: .*$/m, ` * Opts: see firmware/i18n/gen.mjs (kbx_${name}_${size})`),
     );
   }
 }

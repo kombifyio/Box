@@ -27,6 +27,7 @@
 #include "c6_sd.h"
 #include "c6_wake.h"
 #include "cloud_auth.h"
+#include "i18n.h"
 #include "net_wifi.h"
 #include "session_url.h"
 #include "voice_control.h"
@@ -178,7 +179,6 @@ static bool s_has_err;
 static char s_caption[256];
 static bool s_caption_agent;
 static uint32_t s_caption_seq;
-static char s_locale[8] = "de-DE";
 
 static char *s_auth;          /* "Bearer <access token>", wiped after the turn */
 static char s_sid[64];
@@ -756,8 +756,8 @@ static void ws_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
             ",\"front_door\":{\"version\":1,\"routes\":[\"agent\"]}";
         snprintf(start, sizeof(start),
                  "{\"type\":\"start\",\"media_transport\":\"websocket\",\"locale\":\"%s\","
-                 "\"activity_detection\":{\"automatic\":true}%s%s}", s_locale, door, wake);
-        ESP_LOGI(TAG, "ws connected (heap %u) - start locale=%s", (unsigned)esp_get_free_heap_size(), s_locale);
+                 "\"activity_detection\":{\"automatic\":true}%s%s}", i18n_speech_locale(), door, wake);
+        ESP_LOGI(TAG, "ws connected (heap %u) - start locale=%s", (unsigned)esp_get_free_heap_size(), i18n_speech_locale());
         esp_websocket_client_send_text(s_ws, start, (int)strlen(start), pdMS_TO_TICKS(2000));
         break;
     }
@@ -1751,9 +1751,6 @@ static void load_settings(void)
 {
     nvs_handle_t h;
     if (nvs_open("c6_voice", NVS_READONLY, &h) != ESP_OK) return;
-    size_t n = sizeof(s_locale);
-    char tmp[sizeof(s_locale)];
-    if (nvs_get_str(h, "locale", tmp, &n) == ESP_OK) strlcpy(s_locale, tmp, sizeof(s_locale));
     uint8_t v = FOLLOWUPS_DEFAULT;
     if (nvs_get_u8(h, "maxfu", &v) == ESP_OK && v <= FOLLOWUPS_MAX) s_max_followups = v;
     uint8_t ver = 0;
@@ -1938,23 +1935,6 @@ bool c6_voice_caption(char *out, size_t capacity, bool *from_agent, uint32_t *se
     return has;
 }
 
-void c6_voice_set_locale(const char *locale)
-{
-    if (!locale || strlen(locale) >= sizeof(s_locale)) return;
-    strlcpy(s_locale, locale, sizeof(s_locale));
-    nvs_handle_t h;
-    if (nvs_open("c6_voice", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_str(h, "locale", s_locale);
-        nvs_commit(h);
-        nvs_close(h);
-    }
-}
-
-const char *c6_voice_locale(void)
-{
-    return s_locale;
-}
-
 esp_err_t c6_voice_set_max_followups(unsigned n)
 {
     if (n > FOLLOWUPS_MAX) return ESP_ERR_INVALID_ARG;
@@ -2004,6 +1984,6 @@ void c6_voice_log_status(void)
     cloud_auth_get_status(&st);
     ESP_LOGI(TAG, "status: state=%d paired=%d pairing=%d auth_err=%s last_err=%s locale=%s heap=%u largest=%u",
              (int)s_state, st.paired, st.pairing, st.error_code[0] ? st.error_code : "-", err[0] ? err : "-",
-             s_locale, (unsigned)esp_get_free_heap_size(),
+             i18n_speech_locale(), (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }

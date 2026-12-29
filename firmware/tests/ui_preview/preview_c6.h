@@ -14,15 +14,15 @@
 #include "c6_wake.h"
 #include "i18n.h"
 
-static const char *const LOCALES[] = { "en", "de" };   /* the languages this board has */
+static const char *const LOCALES[] = { "en", "de", "es", "fr", "zh-Hans", "ar" };
 
 static lv_display_t *s_display;
 static c6_voice_state_t s_voice;
 static kbx_voice_error_kind_t s_error;
 static const char *s_error_code = "";
 static cloud_auth_status_t s_cloud;
-static char s_locale[8] = "en-US", s_caption[256];
-static bool s_from_agent, s_wifi = true;
+static char s_caption[256];
+static bool s_from_agent, s_companion, s_wifi = true;
 static uint32_t s_seq;
 static int s_volume = 64, s_level;
 static unsigned s_followups = 3;
@@ -45,12 +45,10 @@ esp_err_t c6_power_off(void) { return ESP_OK; }
 
 c6_voice_state_t c6_voice_state(void) { return s_voice; }
 bool c6_voice_wake_checking(void) { return false; }
-bool c6_voice_companion(void) { return false; }
+bool c6_voice_companion(void) { return s_companion; }
 void c6_voice_tap(void) {}
 void c6_voice_error(char *out, size_t capacity) { snprintf(out, capacity, "%s", s_error_code); }
 kbx_voice_error_kind_t c6_voice_error_kind(void) { return s_error; }
-void c6_voice_set_locale(const char *locale) { snprintf(s_locale, sizeof(s_locale), "%s", locale); }
-const char *c6_voice_locale(void) { return s_locale; }
 esp_err_t c6_voice_set_max_followups(unsigned n) { s_followups = n; return ESP_OK; }
 unsigned c6_voice_max_followups(void) { return s_followups; }
 bool c6_voice_caption(char *out, size_t capacity, bool *from_agent, uint32_t *seq)
@@ -98,16 +96,33 @@ static void fail(kbx_voice_error_kind_t kind, const char *code)
     s_voice = C6_VOICE_ERROR;
 }
 
-/* A tap on the button with this text. */
-static bool press(lv_obj_t *o, const char *text)
+/* The visible label with this text on the uppermost sheet that has one. */
+static lv_obj_t *find_label(lv_obj_t *o, const char *text)
 {
-    if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) return false;
-    if (lv_obj_check_type(o, &lv_label_class) && !strcmp(lv_label_get_text(o), text)) {
-        lv_obj_send_event(lv_obj_get_parent(o), LV_EVENT_CLICKED, NULL);
-        return true;
+    if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) return NULL;
+    if (lv_obj_check_type(o, &lv_label_class) && !strcmp(lv_label_get_text(o), text)) return o;
+    for (uint32_t i = lv_obj_get_child_count(o); i-- > 0;) {
+        lv_obj_t *l = find_label(lv_obj_get_child(o, i), text);
+        if (l) return l;
     }
-    for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) if (press(lv_obj_get_child(o, i), text)) return true;
-    return false;
+    return NULL;
+}
+
+/* A label keeps Arabic in its joined forms, so this compares labels. */
+static lv_obj_t *label_of(const char *frame, i18n_id_t name)
+{
+    lv_obj_t *want = lv_label_create(lv_layer_top());
+    lv_label_set_text(want, i18n_str(name));
+    lv_obj_t *l = find_label(lv_screen_active(), lv_label_get_text(want));
+    lv_obj_delete(want);
+    if (!l) fault(frame, "no such text", i18n_str(name));
+    return l;
+}
+
+static void press_button(const char *frame, i18n_id_t name)
+{
+    lv_obj_t *l = label_of(frame, name);
+    if (l) lv_obj_send_event(lv_obj_get_parent(l), LV_EVENT_CLICKED, NULL);
 }
 
 /* Back to the start screen; a turn that begins closes the settings. */
@@ -115,6 +130,7 @@ static void reset_state(void)
 {
     lv_display_trigger_activity(NULL);
     s_wifi = true;
+    s_companion = false;
     s_level = 0;
     s_volume = 64;
     s_followups = 3;
@@ -132,7 +148,7 @@ static void reset_state(void)
 static void frames(const char *dir, const char *loc)
 {
     char n[64];
-    c6_voice_set_locale(!strcmp(loc, "de") ? "de-DE" : "en-US");
+    i18n_set_locale_tag(loc);
 #define SHOT(id) do { snprintf(n, sizeof(n), "%s-%s", loc, id); dump(dir, n); } while (0)
 
     reset_state(); SHOT("R-01-idle");
@@ -148,6 +164,20 @@ static void frames(const char *dir, const char *loc)
                                  "and the hallway because the sun is setting.");
     run_ms(700); SHOT("R-05-speaking");
 
+    reset_state(); s_level = 35; say(C6_VOICE_SPEAKING, true, answer());
+    run_ms(700); SHOT("R-05b-speaking-own-language");
+
+    reset_state(); s_level = 35; say(C6_VOICE_SPEAKING, true, RARE_ANSWER);
+    run_ms(700); SHOT("R-05c-speaking-rare-character");
+
+    /* What the pill says besides the wake phrase and the frames above. */
+    reset_state(); s_phrase = C6_WAKE_OFF; run_ms(100); SHOT("R-01b-idle-tap");
+    s_cloud.paired = false; run_ms(100); SHOT("R-01c-idle-no-account");
+    s_wifi = false; run_ms(100); SHOT("R-01d-idle-no-wifi");
+    reset_state(); s_phrase = C6_WAKE_HEY_KOMBIFY; run_ms(100); SHOT("R-01e-idle-longest-phrase");
+    reset_state(); s_voice = C6_VOICE_CONNECTING; run_ms(500); SHOT("R-02-connecting");
+    reset_state(); s_companion = true; s_voice = C6_VOICE_THINKING; run_ms(500); SHOT("R-04b-companion");
+
     reset_state(); s_cloud.paired = false; s_cloud.pairing = true;
     snprintf(s_cloud.user_code, sizeof(s_cloud.user_code), "WDJB-MJHT");
     snprintf(s_cloud.verification_uri_complete, sizeof(s_cloud.verification_uri_complete),
@@ -156,15 +186,19 @@ static void frames(const char *dir, const char *loc)
     s_cloud.pairing = false; s_cloud.paired = true; run_ms(400); SHOT("R-08b-paired");
 
     /* A code that ran out, and the sign-in started again from that screen. */
-    extern const char *const kbx_i18n_EN[I18N__COUNT], *const kbx_i18n_DE[I18N__COUNT];
     reset_state(); s_cloud.paired = false; c6_ui_show_pairing(); run_ms(400);
     s_cloud.pairing = false; snprintf(s_cloud.error_code, sizeof(s_cloud.error_code), "expired_token");
     run_ms(400); SHOT("R-08c-pair-retry");
-    if (!press(lv_screen_active(), (!strcmp(loc, "de") ? kbx_i18n_DE : kbx_i18n_EN)[I18N_UI2_RETRY])) fault("R-08c-pair-retry", "no such button", "retry");
+    press_button("R-08c-pair-retry", I18N_UI2_RETRY);
     run_ms(400); SHOT("R-08d-pair-again");
 
     reset_state(); fail(KBX_VOICE_ERR_SERVICE, "speechkit_unavailable"); run_ms(500); SHOT("R-11-error");
     reset_state(); fail(KBX_VOICE_ERR_CONSENT, "voice_consent_required"); run_ms(500); SHOT("R-11b-error-consent");
+    reset_state(); fail(KBX_VOICE_ERR_RIGHT, "permission_denied"); run_ms(500); SHOT("R-11d-error-right");
+    reset_state(); fail(KBX_VOICE_ERR_EXPIRED, "auth_expired"); run_ms(500); SHOT("R-11e-error-expired");
+    reset_state(); fail(KBX_VOICE_ERR_OFFLINE, "wifi_down"); run_ms(500); SHOT("R-11i-error-offline");
+    reset_state(); fail(KBX_VOICE_ERR_SIGNIN, "signed_out"); run_ms(500); SHOT("R-11j-error-signin");
+    reset_state(); fail(KBX_VOICE_ERR_UNKNOWN, "no_speech"); run_ms(500); SHOT("R-11k-error-no-speech");
     reset_state(); say(C6_VOICE_SPEAKING, true, "The living room is at 30 %."); run_ms(300);
     fail(KBX_VOICE_ERR_REPLY, "audio_downstream_failed"); run_ms(500); SHOT("R-11g-error-reply");
     reset_state(); fail(KBX_VOICE_ERR_UNKNOWN, "bad_frame"); run_ms(500); SHOT("R-11h-error-unknown");
@@ -183,6 +217,10 @@ static void frames(const char *dir, const char *loc)
         page_back();
     }
     c6_ui_show_settings_at("confirm"); run_ms(300); SHOT("S-15-power-off");
+    press_button("S-15-power-off", I18N_POWER_OFF); run_ms(300); SHOT("S-16-powering-off");
+    /* A Box is off after this text; the preview goes on without it. */
+    lv_obj_t *off = label_of("S-16-powering-off", I18N_POWERING_OFF);
+    if (off) lv_obj_delete(off);
 
     /* Everything off: the values in their other state. */
     reset_state(); s_phrase = C6_WAKE_OFF; s_wifi = false; s_cloud.paired = false; s_followups = 0; s_volume = 100;

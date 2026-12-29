@@ -15,7 +15,7 @@
 void ui_status_date(char *out, size_t cap, const struct tm *tm)
 {
     const i18n_locale_t l = i18n_locale();
-    strftime(out, cap, l == I18N_LOCALE_DE ? "%d.%m.%Y" : l == I18N_LOCALE_ES ? "%d/%m/%Y" : "%Y-%m-%d", tm);
+    strftime(out, cap, l == I18N_LOCALE_DE ? "%d.%m.%Y" : l == I18N_LOCALE_ES || l == I18N_LOCALE_FR ? "%d/%m/%Y" : "%Y-%m-%d", tm);
 }
 
 const char *ui_status_battery(int percent)
@@ -36,6 +36,6 @@ void ui_status_climate(char *temp, size_t temp_cap, char *rh, size_t rh_cap)
     const i18n_locale_t l = i18n_locale();
     const int tenths = (int)lroundf(t * 10.0f);
     snprintf(temp, temp_cap, "%s%d%c%d", tenths < 0 ? "-" : "", abs(tenths) / 10,
-             l == I18N_LOCALE_DE || l == I18N_LOCALE_ES ? ',' : '.', abs(tenths) % 10);
+             l == I18N_LOCALE_DE || l == I18N_LOCALE_ES || l == I18N_LOCALE_FR ? ',' : '.', abs(tenths) % 10);
     snprintf(rh, rh_cap, "%d", (int)lroundf(h));
 }

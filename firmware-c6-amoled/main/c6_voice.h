@@ -56,9 +56,6 @@ void c6_voice_error(char *out, size_t capacity);
 kbx_voice_error_kind_t c6_voice_error_kind(void);
 /* Latest transcript of the current turn; seq changes with the text. */
 bool c6_voice_caption(char *out, size_t capacity, bool *from_agent, uint32_t *seq);
-/* Speech locale for the start frame, e.g. "de-DE"; persisted. */
-void c6_voice_set_locale(const char *locale);
-const char *c6_voice_locale(void);
 void c6_voice_log_status(void);
 /* Conversation mode: follow-up turns after a reply that expects an answer,
  * 0..3 per tap or wake hit (account setting assist.max_followups; persisted). */

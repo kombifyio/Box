@@ -21,7 +21,9 @@
 #include "cloud_auth.h"
 #include "first_setup.h"
 #include "fw_update_manifest.h"
+#include "i18n.h"
 #include "net_wifi.h"
+#include "nvs.h"
 
 static const char *TAG = "kombify_box_c6";
 
@@ -59,6 +61,29 @@ static void log_heap(const char *stage)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }
 
+/* The language is kept like on the S3 boards (i18n.c). A box without one takes
+ * the choice that older firmware kept with the voice settings, and starts in
+ * German when there is none, as this board always did. */
+static void language_init(void)
+{
+    char tag[16];
+    size_t n = sizeof(tag);
+    nvs_handle_t h;
+    i18n_init();
+    bool found = false;
+    if (nvs_open("kbx_ui", NVS_READONLY, &h) == ESP_OK) {
+        found = nvs_get_str(h, "locale", tag, &n) == ESP_OK;
+        nvs_close(h);
+    }
+    if (found) return;
+    n = sizeof(tag);
+    if (nvs_open("c6_voice", NVS_READONLY, &h) == ESP_OK) {
+        found = nvs_get_str(h, "locale", tag, &n) == ESP_OK;
+        nvs_close(h);
+    }
+    (void)i18n_set_locale_tag(found ? tag : "de");
+}
+
 void app_main(void)
 {
     const esp_app_desc_t *app = esp_app_get_description();
@@ -71,6 +96,7 @@ void app_main(void)
     crt_bundle_to_ram();
     ESP_ERROR_CHECK(net_wifi_init());
     log_heap("wifi");
+    language_init();
     ESP_ERROR_CHECK(cloud_auth_init());
     /* Freshly flashed from the browser: joins Wi-Fi and links by itself. */
     (void)first_setup_begin();

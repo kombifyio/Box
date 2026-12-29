@@ -18,6 +18,7 @@
 #include "c6_power.h"
 #include "c6_voice.h"
 #include "c6_wake.h"
+#include "caption.h"
 #include "cloud_auth.h"
 #include "display_design.h"
 #include "display_profile.h"
@@ -26,8 +27,6 @@
 #include "ui_list.h"
 #include "ui_theme.h"
 
-LV_FONT_DECLARE(kbx_lat_16);
-LV_FONT_DECLARE(kbx_lat_20);
 LV_FONT_DECLARE(kbx_lat_28);
 
 static const char *TAG = "c6_ui";
@@ -47,7 +46,7 @@ static const char *TAG = "c6_ui";
  * over KBX_STATE_FADE_MS. While a recognised or spoken sentence is shown the
  * orb sits behind KBX_REPLY_SCRIM_PCT of ground colour (here: its opacity)
  * and the sentence is drawn in front in the 28 px face (20 px when it is
- * long). No PSRAM here, so the grey is a runtime recolour of the mark
+ * long, and in Chinese and Arabic, which have no 28 px face). No PSRAM here, so the grey is a runtime recolour of the mark
  * instead of a baked copy. */
 #define IDLE_GREY_OPA    (255 * (100 - KBX_IDLE_MARK_SAT_PCT) / 100)   /* recolor strength at rest */
 #define IDLE_MARK_OPA    (255 * KBX_IDLE_MARK_BRIGHT_PCT / 100)
@@ -81,79 +80,6 @@ typedef enum { ORB_INACTIVE, ORB_CONNECTING, ORB_LISTENING, ORB_PROCESSING, ORB_
 static const uint32_t LEAD[] = { 0x9CA3B8, 0x38BDF8, 0x34D399, 0xFBBF24, 0x818CF8, 0xF87171 };
 static const uint32_t TRAIL[] = { 0x64748B, 0x818CF8, 0x38BDF8, 0xF472B6, 0xA78BFA, 0xFB7185 };
 
-typedef struct {
-    const char *tap, *connect_account, *connecting, *listening, *thinking, *speaking;
-    const char *no_wifi, *no_speech, *offline, *signin, *service;
-    const char *pair_title, *pair_hint, *pair_wait, *paired, *cancel;
-    const char *volume, *brightness, *language, *lang_name, *wifi, *wifi_none, *network, *ip, *account, *version;
-    const char *disconnect, *connect, *done, *off;
-    const char *design, *classic, *watch, *design_note;
-    const char *wake, *followups, *say_fmt;
-    const char *power_off, *powering_off;
-    const char *power_confirm;
-    const char *companion;
-    const char *right, *consent, *expired;
-} strings_t;
-
-static const strings_t DE = {
-    .tap = "Tippen zum Sprechen", .connect_account = "Tippen: Konto verbinden",
-    .connecting = "Verbinde …", .listening = "Ich höre zu", .thinking = "Denke nach …",
-    .speaking = "Antwortet", .no_wifi = "Kein WLAN", .no_speech = "Nichts gehört",
-    .offline = "Keine Verbindung", .signin = "Bitte Konto neu verbinden",
-    .service = "Dienst nicht erreichbar",
-    .pair_title = "Mit kombify verbinden", .pair_hint = "QR-Code mit dem Handy scannen\nund den Code bestätigen.",
-    .pair_wait = "Anmeldung wird vorbereitet …", .paired = "Verbunden",
-    .cancel = "Abbrechen", .volume = "Lautstärke", .brightness = "Helligkeit", .language = "Sprache", .lang_name = "Deutsch",
-    .wifi = "WLAN", .wifi_none = "Nicht eingerichtet", .network = "Netzwerk", .ip = "IP-Adresse",
-    .account = "Konto", .version = "Version", .disconnect = "Konto trennen",
-    .connect = "Verbinden", .done = "Fertig", .off = "Aus",
-    .design = "Design", .classic = "Klassisch", .watch = "Uhr",
-    .design_note = "Für ein neues Design startet die Box neu.",
-    .power_off = "Ausschalten", .powering_off = "Wird ausgeschaltet.\nZum Einschalten kurz PWR dr\u00fccken.",
-    .wake = "Aktivierungswort", .followups = "Nachfragen", .say_fmt = "Sag \"%s\" oder tippe",
-    .power_confirm = "Wirklich ausschalten?",
-    .companion = "Frage den Companion …",
-    .right = "Sprache nicht im Tarif",
-    .consent = "Sprache in der App erlauben", .expired = "Sitzung abgelaufen",
-};
-
-static const strings_t EN = {
-    .tap = "Tap to talk", .connect_account = "Tap to connect your account",
-    .connecting = "Connecting …", .listening = "Listening", .thinking = "Thinking …",
-    .speaking = "Answering", .no_wifi = "No Wi-Fi", .no_speech = "Didn't hear anything",
-    .offline = "No connection", .signin = "Please reconnect your account",
-    .service = "Service unavailable",
-    .pair_title = "Connect to kombify", .pair_hint = "Scan the QR code with your phone\nand confirm the code.",
-    .pair_wait = "Preparing sign-in …", .paired = "Connected",
-    .cancel = "Cancel", .volume = "Volume", .brightness = "Brightness", .language = "Language", .lang_name = "English",
-    .wifi = "Wi-Fi", .wifi_none = "Not set up", .network = "Network", .ip = "IP address",
-    .account = "Account", .version = "Version", .disconnect = "Disconnect account",
-    .connect = "Connect", .done = "Done", .off = "Off",
-    .design = "Design", .classic = "Classic", .watch = "Watch",
-    .design_note = "The Box restarts for a new design.",
-    .power_off = "Power off", .powering_off = "Powering off.\nPress PWR briefly to turn on.",
-    .wake = "Wake word", .followups = "Follow-ups", .say_fmt = "Say \"%s\" or tap",
-    .power_confirm = "Power off now?",
-    .companion = "Asking Companion …",
-    .right = "Voice is not in this plan",
-    .consent = "Allow voice in the app", .expired = "Session expired",
-};
-
-static const strings_t *S(void)
-{
-    return strncmp(c6_voice_locale(), "de", 2) == 0 ? &DE : &EN;
-}
-
-/* A text of the S3 boards (firmware/i18n/messages.json), in this box's
- * language. The table is constant and stays in flash. */
-extern const char *const kbx_i18n_EN[I18N__COUNT];
-extern const char *const kbx_i18n_DE[I18N__COUNT];
-
-static const char *shared(i18n_id_t id)
-{
-    return (S() == &DE ? kbx_i18n_DE : kbx_i18n_EN)[id];
-}
-
 static lv_obj_t *s_halo, *s_ring, *s_core, *s_mark, *s_stage, *s_say, *s_pill, *s_pill_label, *s_wifi_icon;
 static lv_obj_t *s_glow, *s_scrim, *s_time, *s_bat;       /* watch design only */
 static lv_obj_t *s_confirm, *s_confirm_title;            /* power-off confirmation */
@@ -162,6 +88,7 @@ static bool s_watch;                                     /* the watch design run
 static uint32_t s_design_idle_since_ms;
 static lv_obj_t *s_pair_sheet, *s_pair_title, *s_pair_qr, *s_pair_code, *s_pair_hint, *s_pair_btn_label;
 static lv_obj_t *s_pair_retry;                           /* exists only while a sign-in failed */
+static uint32_t s_epoch = UINT32_MAX;                    /* language the labels are set in (i18n_epoch) */
 static lv_obj_t *s_settings;
 static orb_t s_orb = (orb_t)-1;
 static bool s_spinning;
@@ -173,7 +100,6 @@ static bool s_say_on;
 static uint32_t s_idle_since_ms;
 static lv_point_t s_press;             /* touch-down point (swipe start) */
 static bool s_swipe_armed;
-static const char *s_pill_text;
 static char s_pill_buf[64];
 static char s_pill_last[64];
 static bool s_pair_open;
@@ -218,6 +144,27 @@ static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, uint32_t color)
     return l;
 }
 
+static lv_obj_t *text_label(lv_obj_t *parent, i18n_font_size_t size, uint32_t color)
+{
+    lv_obj_t *l = label(parent, i18n_font(size), color);
+    i18n_style_label(l, size);
+    return l;
+}
+
+/* A text of a dialog, with the face and the direction of its language. */
+static void text_set(lv_obj_t *l, i18n_font_size_t size, i18n_id_t id)
+{
+    i18n_style_label(l, size);
+    lv_label_set_text(l, i18n_str(id));
+}
+
+/* The 28 px face exists for Latin letters only. */
+static const lv_font_t *large_font(void)
+{
+    const i18n_locale_t l = i18n_locale();
+    return l == I18N_LOCALE_ZH_HANS || l == I18N_LOCALE_AR ? i18n_font(I18N_FONT_20) : &kbx_lat_28;
+}
+
 static lv_obj_t *button(lv_obj_t *parent, const char *text, bool primary, lv_event_cb_t cb, lv_obj_t **label_out)
 {
     lv_obj_t *b = lv_button_create(parent);
@@ -227,7 +174,7 @@ static lv_obj_t *button(lv_obj_t *parent, const char *text, bool primary, lv_eve
     lv_obj_set_style_bg_color(b, lv_color_hex(primary ? KBX_COL_BRAND : KBX_COL_SURF2), 0);
     lv_obj_set_style_border_width(b, primary ? 0 : 1, 0);
     lv_obj_set_style_border_color(b, lv_color_hex(KBX_COL_LINE), 0);
-    lv_obj_t *l = label(b, &kbx_lat_20, primary ? KBX_COL_BG : KBX_COL_TEXT_HI);
+    lv_obj_t *l = text_label(b, I18N_FONT_20, primary ? KBX_COL_BG : KBX_COL_TEXT_HI);
     lv_label_set_text(l, text);
     lv_obj_center(l);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
@@ -387,16 +334,16 @@ static void pair_cancel_cb(lv_event_t *e)
 
 static void pair_open(void)
 {
-    const strings_t *s = S();
     pair_retry_remove();
     s_pair_open = true;
     s_paired_at = 0;
     s_pair_uri[0] = '\0';
-    lv_label_set_text(s_pair_title, s->pair_title);
-    lv_label_set_text(s_pair_hint, s->pair_wait);
+    text_set(s_pair_title, I18N_FONT_20, I18N_PAIR_TITLE);
+    text_set(s_pair_hint, I18N_FONT_16, I18N_PAIR_WAIT);
+    lv_obj_set_style_text_font(s_pair_code, &kbx_lat_28, 0);
     lv_label_set_text(s_pair_code, "");
     lv_obj_remove_flag(s_pair_code, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(s_pair_btn_label, s->cancel);
+    text_set(s_pair_btn_label, I18N_FONT_20, I18N_UI2_CANCEL);
     lv_obj_add_flag(s_pair_qr, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(s_pair_sheet, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_pair_sheet);
@@ -417,16 +364,16 @@ static void pair_retry_cb(lv_event_t *e)
 static void pair_tick(void)
 {
     if (!s_pair_open) return;
-    const strings_t *s = S();
     cloud_auth_status_t st;
     cloud_auth_get_status(&st);
     if (st.paired && !st.pairing) {
         if (!s_paired_at) {
             s_paired_at = lv_tick_get();
             lv_obj_add_flag(s_pair_qr, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(s_pair_code, s->paired);
+            lv_obj_set_style_text_font(s_pair_code, large_font(), 0);
+            lv_label_set_text(s_pair_code, i18n_str(I18N_CLOUD_CONNECTED));
             lv_label_set_text(s_pair_hint, "");
-            lv_label_set_text(s_pair_btn_label, s->done);
+            text_set(s_pair_btn_label, I18N_FONT_20, I18N_CLOUD_DONE);
         } else if (lv_tick_elaps((uint32_t)s_paired_at) > 2500) {
             pair_close();
         }
@@ -437,14 +384,14 @@ static void pair_tick(void)
         lv_qrcode_update(s_pair_qr, s_pair_uri, strlen(s_pair_uri));
         lv_obj_remove_flag(s_pair_qr, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(s_pair_code, st.user_code);
-        lv_label_set_text(s_pair_hint, s->pair_hint);
+        text_set(s_pair_hint, I18N_FONT_16, I18N_PAIR_SCAN);
     } else if (!st.pairing && !st.paired && st.error_code[0] && !s_pair_retry) {
         /* One sentence and a way to try again; the code is for the log. */
         ESP_LOGW(TAG, "pairing failed: %s", st.error_code);
         lv_obj_add_flag(s_pair_qr, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_pair_code, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(s_pair_hint, shared(I18N_CLOUD_RETRY));
-        s_pair_retry = button(s_pair_sheet, shared(I18N_UI2_RETRY), true, pair_retry_cb, NULL);
+        text_set(s_pair_hint, I18N_FONT_16, I18N_CLOUD_RETRY);
+        s_pair_retry = button(s_pair_sheet, i18n_str(I18N_UI2_RETRY), true, pair_retry_cb, NULL);
         lv_obj_move_to_index(s_pair_retry, -2);   /* above "Cancel" */
     }
 }
@@ -474,15 +421,15 @@ static void build_pair_sheet(lv_obj_t *scr)
 {
     s_pair_sheet = sheet(scr);
     as_column(s_pair_sheet);
-    s_pair_title = label(s_pair_sheet, &kbx_lat_20, KBX_COL_TEXT_HI);
+    s_pair_title = text_label(s_pair_sheet, I18N_FONT_20, KBX_COL_TEXT_HI);
     s_pair_qr = lv_qrcode_create(s_pair_sheet);
     lv_qrcode_set_size(s_pair_qr, P->qr_d - 16);
     lv_qrcode_set_dark_color(s_pair_qr, lv_color_hex(KBX_COL_BG));
     lv_qrcode_set_light_color(s_pair_qr, lv_color_white());
     lv_obj_set_style_border_color(s_pair_qr, lv_color_white(), 0);
     lv_obj_set_style_border_width(s_pair_qr, 8, 0);
-    s_pair_code = label(s_pair_sheet, &lv_font_montserrat_28, KBX_COL_BRAND);
-    s_pair_hint = label(s_pair_sheet, &kbx_lat_16, KBX_COL_TEXT_LO);
+    s_pair_code = label(s_pair_sheet, &kbx_lat_28, KBX_COL_BRAND);
+    s_pair_hint = text_label(s_pair_sheet, I18N_FONT_16, KBX_COL_TEXT_LO);
     lv_obj_set_width(s_pair_hint, P->sheet_w);
     lv_obj_set_style_text_align(s_pair_hint, LV_TEXT_ALIGN_CENTER, 0);
     button(s_pair_sheet, "", false, pair_cancel_cb, &s_pair_btn_label);
@@ -548,10 +495,10 @@ static void power_off_timer(lv_timer_t *t)
  * cuts the rails. */
 static void power_confirm_open(void)
 {
-    const strings_t *s = S();
-    lv_label_set_text(s_confirm_title, s->power_confirm);
-    lv_label_set_text(s_confirm_ok_label, s->power_off);
-    lv_label_set_text(s_confirm_cancel_label, s->cancel);
+    text_set(s_confirm_title, I18N_FONT_20, I18N_POWER_CONFIRM);
+    lv_obj_set_style_text_font(s_confirm_title, large_font(), 0);
+    text_set(s_confirm_ok_label, I18N_FONT_20, I18N_POWER_OFF);
+    text_set(s_confirm_cancel_label, I18N_FONT_20, I18N_UI2_CANCEL);
     lv_obj_remove_flag(s_confirm, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_confirm);
 }
@@ -568,18 +515,31 @@ static void power_off_cb(lv_event_t *e)
     (void)e;
     lv_obj_add_flag(s_confirm, LV_OBJ_FLAG_HIDDEN);
     kbx_list_close();
-    lv_obj_t *l = label(s_settings, &kbx_lat_20, KBX_COL_TEXT_HI);
+    lv_obj_t *l = text_label(s_settings, I18N_FONT_20, KBX_COL_TEXT_HI);
     lv_obj_set_width(l, P->list_w);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(l, S()->powering_off);
+    lv_label_set_text(l, i18n_str(I18N_POWERING_OFF));
     lv_obj_center(l);
     lv_timer_t *t = lv_timer_create(power_off_timer, 1500, NULL);
     lv_timer_set_repeat_count(t, 1);
 }
 
+/* The languages the screen can show, each with its own name; the S3 boards
+ * offer the same ones. */
+static const i18n_locale_t LOCALES[] = {
+    I18N_LOCALE_EN, I18N_LOCALE_DE, I18N_LOCALE_ES, I18N_LOCALE_FR, I18N_LOCALE_ZH_HANS, I18N_LOCALE_AR,
+};
+#define LOCALE_COUNT ((int)(sizeof(LOCALES) / sizeof(LOCALES[0])))
+
 static int choices(int row)
 {
-    return row == ROW_WAKE ? C6_WAKE_COUNT + 1 : row == ROW_FOLLOW ? 4 : row == ROW_LANG || row == ROW_DESIGN ? 2 : 0;
+    switch (row) {
+    case ROW_WAKE: return C6_WAKE_COUNT + 1;
+    case ROW_FOLLOW: return 4;
+    case ROW_LANG: return LOCALE_COUNT;
+    case ROW_DESIGN: return 2;
+    default: return 0;
+    }
 }
 
 /* Percent or index of the active choice. */
@@ -590,7 +550,9 @@ static int value_of(int row)
     case ROW_BRIGHT: return s_bright;
     case ROW_WAKE: return (int)c6_wake_phrase() + 1;
     case ROW_FOLLOW: return (int)c6_voice_max_followups();
-    case ROW_LANG: return S() == &EN;
+    case ROW_LANG:
+        for (int i = 0; i < LOCALE_COUNT; i++) if (LOCALES[i] == i18n_locale()) return i;
+        return 0;
     case ROW_DESIGN: return kbx_design_stored() == KBX_DESIGN_WATCH;
     default: return 0;
     }
@@ -598,10 +560,9 @@ static int value_of(int row)
 
 static const char *choice_name(int row, int i, char *buf, size_t cap)
 {
-    const strings_t *s = S();
-    if (row == ROW_LANG) return i ? EN.lang_name : DE.lang_name;
-    if (row == ROW_DESIGN) return i ? s->watch : s->classic;
-    if (!i) return s->off;
+    if (row == ROW_LANG) return i18n_language_name(LOCALES[i]);
+    if (row == ROW_DESIGN) return i18n_str(i ? I18N_DESIGN_WATCH : I18N_DESIGN_CLASSIC);
+    if (!i) return i18n_str(I18N_SET_OFF);
     if (row == ROW_WAKE) return c6_wake_phrase_name((c6_wake_phrase_t)(i - 1));
     snprintf(buf, cap, "%d", i);
     return buf;
@@ -609,16 +570,15 @@ static const char *choice_name(int row, int i, char *buf, size_t cap)
 
 static const char *text_of(int row, char *buf, size_t cap)
 {
-    const strings_t *s = S();
     const char *ssid = net_wifi_ssid();
     switch (row) {
     case ROW_WIFI:
-    case ROW_NET: return ssid && ssid[0] ? ssid : s->wifi_none;
+    case ROW_NET: return ssid && ssid[0] ? ssid : i18n_str(I18N_WIFI_NONE);
     case ROW_IP: return net_wifi_is_connected(buf, cap) ? buf : "-";
     case ROW_ACCOUNT: {
         cloud_auth_status_t st;
         cloud_auth_get_status(&st);
-        return st.paired ? s->paired : s->connect;
+        return i18n_str(st.paired ? I18N_CLOUD_CONNECTED : I18N_ACCOUNT_CONNECT);
     }
     case ROW_VERSION: return esp_app_get_description()->version;
     default: return choice_name(row, value_of(row), buf, cap);
@@ -640,14 +600,13 @@ static void settings_refresh(void)
 
 static void choose(int row, int i)
 {
-    if (i == value_of(row)) return;
+    if (row != ROW_LANG && i == value_of(row)) return;
     switch (row) {
     case ROW_WAKE: c6_wake_set_phrase((c6_wake_phrase_t)(i - 1)); break;
     case ROW_FOLLOW: (void)c6_voice_set_max_followups((unsigned)i); break;
-    case ROW_LANG:
-        c6_voice_set_locale(i ? "en-US" : "de-DE");
-        s_pill_text = NULL;
-        break;
+    /* Also the shown one: an account language the screen cannot show (hi)
+     * leaves the row on English. */
+    case ROW_LANG: (void)i18n_set_locale_tag(i18n_locale_tag(LOCALES[i])); break;
     case ROW_DESIGN: (void)kbx_design_set(i ? KBX_DESIGN_WATCH : KBX_DESIGN_CLASSIC); break;
     default: break;
     }
@@ -696,34 +655,36 @@ static void on_row(int id, int value, bool done)
 
 static void settings_show(int page, int y)
 {
-    const strings_t *s = S();
-    const struct { uint8_t row, kind; const char *name; } MAIN[] = {
-        { ROW_VOLUME, KBX_ROW_SLIDER, s->volume },   { ROW_BRIGHT, KBX_ROW_SLIDER, s->brightness },
-        { ROW_WAKE, KBX_ROW_VALUE, s->wake },        { ROW_FOLLOW, KBX_ROW_VALUE, s->followups },
-        { ROW_LANG, KBX_ROW_VALUE, s->language },    { ROW_DESIGN, KBX_ROW_VALUE, s->design },
-        { ROW_WIFI, KBX_ROW_VALUE, s->wifi },        { ROW_ACCOUNT, KBX_ROW_VALUE, s->account },
-        { ROW_VERSION, KBX_ROW_INFO, s->version },   { ROW_POWER, KBX_ROW_ALERT, s->power_off },
+    static const struct { uint8_t row, kind, name; } MAIN[] = {
+        { ROW_VOLUME, KBX_ROW_SLIDER, I18N_VOLUME },     { ROW_BRIGHT, KBX_ROW_SLIDER, I18N_SET_BRIGHTNESS },
+        { ROW_WAKE, KBX_ROW_VALUE, I18N_UI2_WAKEWORD },  { ROW_FOLLOW, KBX_ROW_VALUE, I18N_SET_FOLLOWUPS },
+        { ROW_LANG, KBX_ROW_VALUE, I18N_SET_LANGUAGE },  { ROW_DESIGN, KBX_ROW_VALUE, I18N_SET_DESIGN },
+        { ROW_WIFI, KBX_ROW_VALUE, I18N_SET_WIFI },      { ROW_ACCOUNT, KBX_ROW_VALUE, I18N_SET_ACCOUNT },
+        { ROW_VERSION, KBX_ROW_INFO, I18N_SET_VERSION }, { ROW_POWER, KBX_ROW_ALERT, I18N_POWER_OFF },
     };
+    _Static_assert(I18N__COUNT <= UINT8_MAX, "a message id fits the table");
     const int rows = (int)(sizeof(MAIN) / sizeof(MAIN[0]));
     const char *title = NULL;
-    for (int i = 0; i < rows; i++) if (MAIN[i].row == page) title = MAIN[i].name;
+    for (int i = 0; i < rows; i++) if (MAIN[i].row == page) title = i18n_str((i18n_id_t)MAIN[i].name);
     s_page = page;
-    kbx_list_begin(s_settings, title, &kbx_lat_20, false, on_row);
+    kbx_list_begin(s_settings, title, i18n_font(I18N_FONT_20), i18n_locale() == I18N_LOCALE_AR, on_row);
     if (page == PAGE_MAIN) {
         for (int i = 0; i < rows; i++) {
-            lv_obj_t *row = kbx_list_row((kbx_row_kind_t)MAIN[i].kind, MAIN[i].row, MAIN[i].name);
+            lv_obj_t *row = kbx_list_row((kbx_row_kind_t)MAIN[i].kind, MAIN[i].row, i18n_str((i18n_id_t)MAIN[i].name));
             if (MAIN[i].row == ROW_BRIGHT) kbx_list_min(row, BRIGHT_MIN);
         }
     } else if (page == ROW_WIFI) {
-        kbx_list_row(KBX_ROW_INFO, ROW_NET, s->network);
-        kbx_list_row(KBX_ROW_INFO, ROW_IP, s->ip);
+        kbx_list_row(KBX_ROW_INFO, ROW_NET, i18n_str(I18N_SET_NETWORK));
+        kbx_list_row(KBX_ROW_INFO, ROW_IP, i18n_str(I18N_SET_IP));
     } else if (page == ROW_ACCOUNT) {
-        kbx_list_row(KBX_ROW_ALERT, ROW_FORGET, s->disconnect);
+        kbx_list_row(KBX_ROW_ALERT, ROW_FORGET, i18n_str(I18N_CLOUD_FORGET));
     } else {
         char buf[8];
-        for (int i = 0; i < choices(page); i++)
-            kbx_list_row(KBX_ROW_OPTION, ROW_CHOICE + i, choice_name(page, i, buf, sizeof(buf)));
-        if (page == ROW_DESIGN) kbx_list_row(KBX_ROW_NOTE, -2, s->design_note);
+        for (int i = 0; i < choices(page); i++) {
+            lv_obj_t *row = kbx_list_row(KBX_ROW_OPTION, ROW_CHOICE + i, choice_name(page, i, buf, sizeof(buf)));
+            if (page == ROW_LANG) kbx_list_name_font(row, i18n_locale_font(LOCALES[i], I18N_FONT_20));
+        }
+        if (page == ROW_DESIGN) kbx_list_row(KBX_ROW_NOTE, -2, i18n_str(I18N_DESIGN_NOTE));
     }
     settings_refresh();
     kbx_list_end(y);
@@ -761,7 +722,7 @@ static void build_power_confirm(lv_obj_t *scr)
 {
     s_confirm = sheet(scr);
     as_column(s_confirm);
-    s_confirm_title = label(s_confirm, &kbx_lat_28, KBX_COL_TEXT_HI);
+    s_confirm_title = label(s_confirm, large_font(), KBX_COL_TEXT_HI);
     lv_obj_set_width(s_confirm_title, P->list_w);
     lv_obj_set_style_text_align(s_confirm_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_t *ok = button(s_confirm, "", false, power_off_cb, &s_confirm_ok_label);
@@ -785,35 +746,40 @@ static void orb_tap_cb(lv_event_t *e)
     c6_voice_tap();
 }
 
+/* The pill has one line: a text too wide for it takes the smaller face. */
 static void pill_set(const char *text)
 {
-    if (s_pill_text && !strcmp(text, s_pill_last)) return;
-    s_pill_text = text;
+    if (!strcmp(text, s_pill_last)) return;
     strlcpy(s_pill_last, text, sizeof(s_pill_last));
+    lv_point_t sz;
+    lv_text_get_size(&sz, text, i18n_font(I18N_FONT_16), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const i18n_font_size_t size = sz.x > P->pill_w - 2 * P->pill_pad ? I18N_FONT_14 : I18N_FONT_16;
+    i18n_style_label(s_pill_label, size);
+    lv_obj_set_style_max_height(s_pill_label, lv_font_get_line_height(i18n_font(size)), 0);
     lv_label_set_text(s_pill_label, text);
 }
 
 /* What a failed turn says in the pill: never its code, which c6_voice.c logs. */
-static const char *error_text(const strings_t *s, const char *code, kbx_voice_error_kind_t kind)
+static i18n_id_t error_text(const char *code, kbx_voice_error_kind_t kind)
 {
-    if (strstr(code, "no_speech")) return s->no_speech;
+    if (strstr(code, "no_speech")) return I18N_ERR_NO_SPEECH;
     switch (kind) {
-    case KBX_VOICE_ERR_OFFLINE: return s->offline;
-    case KBX_VOICE_ERR_SIGNIN: return s->signin;
-    case KBX_VOICE_ERR_SERVICE: return s->service;
+    case KBX_VOICE_ERR_OFFLINE: return I18N_ERR_OFFLINE;
+    case KBX_VOICE_ERR_SIGNIN: return I18N_ERR_SIGNIN;
+    case KBX_VOICE_ERR_SERVICE: return I18N_ERR_SERVICE;
     /* LIMIT and BUSY are never refusal cards on the edge (D-2026-12-09-02
      * rule 2): c6_voice.c holds the turn and retries instead. */
     case KBX_VOICE_ERR_LIMIT:
-    case KBX_VOICE_ERR_BUSY: return s->connecting;
-    case KBX_VOICE_ERR_RIGHT: return s->right;
-    case KBX_VOICE_ERR_CONSENT: return s->consent;
-    case KBX_VOICE_ERR_EXPIRED: return s->expired;
-    case KBX_VOICE_ERR_REPLY: return shared(I18N_STATE_ERROR);   /* its sentence stands in front of the orb */
+    case KBX_VOICE_ERR_BUSY: return I18N_STATUS_CONNECTING;
+    case KBX_VOICE_ERR_RIGHT: return I18N_ERR_RIGHT;
+    case KBX_VOICE_ERR_CONSENT: return I18N_ERR_CONSENT;
+    case KBX_VOICE_ERR_EXPIRED: return I18N_ERR_EXPIRED;
+    case KBX_VOICE_ERR_REPLY: return I18N_STATE_ERROR;   /* its sentence stands in front of the orb */
     default: break;
     }
-    if (strstr(code, "wifi") || strstr(code, "connect")) return s->offline;
-    if (strstr(code, "signed_out") || strstr(code, "signin")) return s->signin;
-    return shared(I18N_ERR_UNKNOWN);
+    if (strstr(code, "wifi") || strstr(code, "connect")) return I18N_ERR_OFFLINE;
+    if (strstr(code, "signed_out") || strstr(code, "signin")) return I18N_ERR_SIGNIN;
+    return I18N_ERR_UNKNOWN;
 }
 
 /* AMOLED: a static screen burns in and lights the room. After 2 min
@@ -839,45 +805,6 @@ static void wake_catcher_cb(lv_event_t *e)
     (void)e;
     screen_set(true);
     lv_display_trigger_activity(NULL);
-}
-
-/* Terminator length at p (ASCII, ellipsis, ideographic and Arabic marks), 0 when p is none. */
-static int sentence_term_len(const char *p)
-{
-    unsigned char c = (unsigned char)p[0];
-    if (c == '.' || c == '!' || c == '?') return 1;
-    if (c == 0xD8 && (unsigned char)p[1] == 0x9F) return 2;                                 /* U+061F */
-    if (c == 0xE2 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0xA6) return 3;  /* U+2026 */
-    if (c == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x82) return 3;  /* U+3002 */
-    if (c == 0xEF && (unsigned char)p[1] == 0xBC &&
-        ((unsigned char)p[2] == 0x9F || (unsigned char)p[2] == 0x81)) return 3;             /* U+FF1F, U+FF01 */
-    return 0;
-}
-
-/* Keeps only the last sentence of an accumulated transcript: the overlay
- * shows the current sentence, never a log (same rule as the S3 boards,
- * firmware/components/kbx_ui/ui_scene.c last_sentence). */
-static void last_sentence(char *text)
-{
-    size_t n = strlen(text);
-    while (n && (text[n - 1] == ' ' || text[n - 1] == '\n')) text[--n] = '\0';
-    const char *start = text;
-    for (const char *p = text; *p;) {
-        int t = sentence_term_len(p);
-        if (!t) {
-            p++;
-            continue;
-        }
-        const char *q = p + t;
-        while (sentence_term_len(q)) q += sentence_term_len(q);   /* "?!", "..." */
-        if (*q == '\0') break;                                    /* trailing terminator */
-        if (*q == ' ' || *q == '\n' || (unsigned char)*p >= 0xE3) {
-            while (*q == ' ' || *q == '\n') q++;
-            if (*q) start = q;
-        }
-        p = q;
-    }
-    if (start != text) memmove(text, start, strlen(start) + 1);
 }
 
 /* ── Watch design rim: time and battery ──────────────────────────────── */
@@ -965,10 +892,22 @@ static void rim_tick(void)
     }
 }
 
+/* A new language, chosen here or in the account: the pill and the sentence are
+ * written again, an open settings page is built again, and a dialog takes it
+ * with its next text. */
+static void relocale(void)
+{
+    if (s_epoch == i18n_epoch()) return;
+    s_epoch = i18n_epoch();
+    s_pill_last[0] = 0;
+    s_caption_seq = UINT32_MAX;
+    if (settings_visible() && kbx_list_count()) settings_show(s_page, kbx_list_scroll_y());
+}
+
 static void tick_cb(lv_timer_t *t)
 {
     (void)t;
-    const strings_t *s = S();
+    relocale();
     c6_voice_state_t vs = c6_voice_wake_checking() ? C6_VOICE_IDLE : c6_voice_state();
     cloud_auth_status_t st;
     cloud_auth_get_status(&st);
@@ -983,23 +922,23 @@ static void tick_cb(lv_timer_t *t)
     orb_level(c6_audio_level());
 
     switch (vs) {
-    case C6_VOICE_CONNECTING: pill_set(s->connecting); break;
-    case C6_VOICE_LISTENING: pill_set(s->listening); break;
-    case C6_VOICE_THINKING: pill_set(c6_voice_companion() ? s->companion : s->thinking); break;
-    case C6_VOICE_SPEAKING: pill_set(s->speaking); break;
+    case C6_VOICE_CONNECTING: pill_set(i18n_str(I18N_STATUS_CONNECTING)); break;
+    case C6_VOICE_LISTENING: pill_set(i18n_str(I18N_STATE_LISTENING)); break;
+    case C6_VOICE_THINKING: pill_set(i18n_str(c6_voice_companion() ? I18N_STATE_COMPANION : I18N_STATE_THINKING)); break;
+    case C6_VOICE_SPEAKING: pill_set(i18n_str(I18N_STATE_ANSWERING)); break;
     case C6_VOICE_ERROR: {
         char code[48];
         c6_voice_error(code, sizeof(code));
-        pill_set(error_text(s, code, c6_voice_error_kind()));
+        pill_set(i18n_str(error_text(code, c6_voice_error_kind())));
         break;
     }
     case C6_VOICE_IDLE:
     default:
         if (wifi && st.paired && c6_wake_listening()) {
-            snprintf(s_pill_buf, sizeof(s_pill_buf), s->say_fmt, c6_wake_phrase_name(c6_wake_phrase()));
+            snprintf(s_pill_buf, sizeof(s_pill_buf), i18n_str(I18N_WAKE_SAY), c6_wake_phrase_name(c6_wake_phrase()));
             pill_set(s_pill_buf);
         } else {
-            pill_set(!wifi ? s->no_wifi : st.paired ? s->tap : s->connect_account);
+            pill_set(i18n_str(!wifi ? I18N_NO_WIFI : st.paired ? I18N_UI2_TAP_TO_TALK : I18N_PAIR_TAP));
         }
         break;
     }
@@ -1013,15 +952,20 @@ static void tick_cb(lv_timer_t *t)
     bool has = c6_voice_caption(caption, sizeof(caption), &agent, &seq);
     /* An answer that could not be played: the S3 boards' sentence instead of
      * the text of the answer. */
-    static bool unplayed_shown;
+    static bool unplayed_shown, unreadable;
     const bool unplayed = (vs == C6_VOICE_ERROR || vs == C6_VOICE_IDLE) && c6_voice_error_kind() == KBX_VOICE_ERR_REPLY;
     if (unplayed) has = agent = true;
     if (seq != s_caption_seq || unplayed != unplayed_shown) {
         s_caption_seq = seq;
         unplayed_shown = unplayed;
-        if (unplayed) strlcpy(caption, shared(I18N_ERR_REPLY), sizeof(caption));
-        else last_sentence(caption);
-        lv_obj_set_style_text_font(s_say, strlen(caption) > SENTENCE_LONG ? &kbx_lat_20 : &kbx_lat_28, 0);
+        if (unplayed) strlcpy(caption, i18n_str(I18N_ERR_REPLY), sizeof(caption));
+        else kbx_caption_last_sentence(caption);
+        size_t chars = 0;
+        for (const char *p = caption; *p; p++) chars += ((unsigned char)*p & 0xC0) != 0x80;
+        const lv_font_t *font = chars > SENTENCE_LONG ? i18n_font(I18N_FONT_20) : large_font();
+        unreadable = kbx_caption_unreadable(caption, font);   /* the orb stays in front */
+        kbx_caption_wrap(caption, sizeof(caption), font, lv_obj_get_style_width(s_say, 0));
+        lv_obj_set_style_text_font(s_say, font, 0);
         lv_obj_set_style_text_color(s_say, lv_color_hex(agent ? KBX_COL_TEXT_HI : KBX_COL_TEXT_MID), 0);
         lv_label_set_text(s_say, caption);
     }
@@ -1029,7 +973,7 @@ static void tick_cb(lv_timer_t *t)
     if (vs != C6_VOICE_IDLE) s_idle_since_ms = 0;
     else if (!s_idle_since_ms) s_idle_since_ms = now_ms | 1U;
     bool hold = vs != C6_VOICE_IDLE || now_ms - s_idle_since_ms < SENTENCE_HOLD_MS;
-    sentence_show(has && hold);
+    sentence_show(has && hold && !unreadable);
 
     static int wifi_shown = -1;
     if (wifi_shown != (int)wifi) {
@@ -1157,7 +1101,7 @@ static void build_pill(lv_obj_t *scr)
     lv_obj_set_style_border_color(s_pill, lv_color_hex(KBX_COL_LINE), 0);
     lv_obj_set_style_border_width(s_pill, 1, 0);
     lv_obj_align(s_pill, LV_ALIGN_CENTER, 0, at_y(P->pill_cy));
-    s_pill_label = label(s_pill, &kbx_lat_16, KBX_COL_TEXT_MID);
+    s_pill_label = text_label(s_pill, I18N_FONT_16, KBX_COL_TEXT_MID);
     lv_obj_set_style_max_width(s_pill_label, P->pill_w - 2 * P->pill_pad, 0);
     lv_label_set_long_mode(s_pill_label, LV_LABEL_LONG_DOT);
     lv_obj_center(s_pill_label);

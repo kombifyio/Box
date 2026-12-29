@@ -51,7 +51,7 @@ static device_config_feed_t s_feed;     /* account-owned, guarded by s_lock */
 static device_config_wake_shortcut_t s_shortcuts[DEVICE_CONFIG_SHORTCUT_MAX];
 static uint8_t s_shortcut_count;
 
-static const char *const k_locales[] = { "en", "de", "es", "zh-Hans", "ar", "hi" };
+static const char *const k_locales[] = { "en", "de", "es", "fr", "zh-Hans", "ar", "hi" };
 #define LOCALE_COUNT (sizeof(k_locales) / sizeof(k_locales[0]))
 
 static void persist_cb(void *arg1, uint32_t arg2)

@@ -35,6 +35,7 @@
 #include "aura_orb.h"
 #include "battery.h"
 #include "box_status.h"
+#include "caption.h"
 #include "display_design.h"
 #include "display_profile.h"
 #include "esp_system.h"
@@ -95,7 +96,7 @@
 #define BUB_RADIUS        16
 static lv_obj_t *s_bubble;                    /* 1-bit panel only */
 static int s_cap_kind = NET_WS_CAPTION_NONE;  /* whose words the bubble is styled for */
-extern const lv_font_t kbx_lat_28;
+extern const lv_font_t kbx_lat_28, kbx_zh_20;
 
 static const char *TAG = "kbx_display";
 
@@ -161,53 +162,6 @@ static bool wake_text(char *out, size_t cap, bool with_label)
     return true;
 }
 
-/* Draw nothing for a character the face cannot show (LVGL would draw an
- * empty box): spaces of odd widths become a plain space, zero-width marks and
- * glyphs missing from the face and its fallback are dropped. In place. */
-static void caption_sanitize(char *text, const lv_font_t *font)
-{
-    char *w = text;
-    const char *r = text;
-    while (*r) {
-        const unsigned char c = (unsigned char)*r;
-        int len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
-        uint32_t cp = c;
-        if (len == 1 && c >= 0x80) cp = 0xFFFD;   /* stray continuation or invalid lead byte */
-        if (len > 1) {
-            cp = c & (0xFF >> (len + 1));
-            for (int i = 1; i < len; i++) {
-                if (((unsigned char)r[i] & 0xC0) != 0x80) { len = i; cp = 0xFFFD; break; }
-                cp = (cp << 6) | ((unsigned char)r[i] & 0x3F);
-            }
-        }
-        if (cp == 0xA0 || cp == 0x202F || cp == 0x2009 || cp == 0x200A || cp == 0x2002 || cp == 0x2003) {
-            *w++ = ' ';
-        } else if (cp == '\n' || cp == '\t') {
-            *w++ = ' ';
-        } else if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0x200E || cp == 0x200F ||
-                   cp == 0xFEFF || cp == 0xFFFD) {
-            /* dropped */
-        } else {
-            lv_font_glyph_dsc_t dsc;
-            if (cp < 0x20 || !lv_font_get_glyph_dsc(font, &dsc, cp, 0)) {
-                /* dropped: no box for a glyph the display lacks */
-            } else {
-                memmove(w, r, (size_t)len);
-                w += len;
-            }
-        }
-        r += len;
-    }
-    *w = '\0';
-    /* a dropped glyph between two spaces must not leave a double space */
-    char *o = text;
-    for (const char *i = text; *i; i++) {
-        if (*i == ' ' && o > text && o[-1] == ' ') continue;
-        *o++ = *i;
-    }
-    *o = '\0';
-}
-
 /* Fit text into `lines` lines of the caption zone. What does not fit is cut at
  * a whole word and closed with an ellipsis, so the last visible line is never
  * a half word. The buffer holds at least 4 spare bytes after the text. */
@@ -236,11 +190,14 @@ static void caption_fit_h(char *text, const lv_font_t *font, int width, int avai
         if (sz.y <= max_h) lo = mid; else hi = mid;
     }
     size_t cut = lo;
-    /* back to the last whole word when there is a space to cut at */
+    /* back to the last whole word when there is a space or a set line break to cut
+     * at; Chinese has no spaces, every character of it (E3 to E9) is a word */
+#define HAN(c) ((unsigned char)(c) >= 0xE3 && (unsigned char)(c) <= 0xE9)
     size_t k = cut;
-    while (k > 0 && text[k] != ' ') k--;
-    if (k > 0) cut = k;
-    while (cut > 0 && (text[cut - 1] == ' ' || text[cut - 1] == ',' || text[cut - 1] == ';' ||
+    while (k > 0 && text[k] != ' ' && text[k] != '\n' && !HAN(text[k])) k--;
+    if (k > 0) cut = k < cut && HAN(text[k]) ? k + 3 : k;
+#undef HAN
+    while (cut > 0 && (text[cut - 1] == ' ' || text[cut - 1] == '\n' || text[cut - 1] == ',' || text[cut - 1] == ';' ||
                        text[cut - 1] == ':')) cut--;
     memcpy(text + cut, "\xE2\x80\xA6", 4);
 }
@@ -248,43 +205,6 @@ static void caption_fit_h(char *text, const lv_font_t *font, int width, int avai
 /* Room of the front text; a bubble takes its padding off. */
 static int front_w(void) { return P->front_w - (MONO ? 2 * BUB_PAD_H : 0); }
 static int front_h(void) { return P->front_h - (MONO ? 2 * BUB_PAD_V : 0); }
-
-/* Length of the sentence terminator at p (ASCII, ellipsis, ideographic and
- * Arabic marks), 0 when p is not one. */
-static int sentence_term_len(const char *p)
-{
-    unsigned char c = (unsigned char)p[0];
-    if (c == '.' || c == '!' || c == '?') return 1;
-    if (c == 0xD8 && (unsigned char)p[1] == 0x9F) return 2;                       /* U+061F */
-    if (c == 0xE2 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0xA6) return 3; /* U+2026 */
-    if (c == 0xE3 && (unsigned char)p[1] == 0x80 && (unsigned char)p[2] == 0x82) return 3; /* U+3002 */
-    if (c == 0xEF && (unsigned char)p[1] == 0xBC &&
-        ((unsigned char)p[2] == 0x9F || (unsigned char)p[2] == 0x81)) return 3;   /* U+FF1F, U+FF01 */
-    return 0;
-}
-
-/* Keep only the last sentence of an accumulated transcript: the reply
- * overlay shows the current sentence, never the log. A sentence ends at a
- * terminator followed by a space or newline (or a CJK terminator). */
-static void last_sentence(char *text)
-{
-    size_t n = strlen(text);
-    while (n && (text[n - 1] == ' ' || text[n - 1] == '\n')) text[--n] = '\0';
-    const char *start = text;
-    for (const char *p = text; *p; ) {
-        int t = sentence_term_len(p);
-        if (!t) { p++; continue; }
-        const char *q = p + t;
-        while (sentence_term_len(q)) q += sentence_term_len(q);      /* "?!", "..." */
-        if (*q == '\0') break;                                       /* trailing terminator */
-        if (*q == ' ' || *q == '\n' || (unsigned char)*p >= 0xE3) {
-            while (*q == ' ' || *q == '\n') q++;
-            if (*q) start = q;
-        }
-        p = q;
-    }
-    if (start != text) memmove(text, start, strlen(start) + 1);
-}
 
 static void clock_init(void)
 {
@@ -306,12 +226,14 @@ static void clock_text(char *out, size_t cap)
  * answers at 28 px kept rewrapping a few words): the 28 px
  * Latin face (ui_theme.h KBX_REPLY_FONT_PX), then the 20 and 16 px faces of
  * the locale; the last one shows the newest lines. The smallest panels start
- * at the 20 px face: 28 px leaves them about one word per line. */
+ * at the 20 px face: 28 px leaves them about one word per line. Chinese has free
+ * text in the 20 px face only (i18n/gen.mjs), a longer sentence is cut there. */
 static const lv_font_t *caption_font_for(const char *text, int width, int avail_h)
 {
     const i18n_locale_t loc = i18n_locale();
+    if (loc == I18N_LOCALE_ZH_HANS) return &kbx_zh_20;
     const bool latin = loc == I18N_LOCALE_EN || loc == I18N_LOCALE_DE || loc == I18N_LOCALE_ES ||
-                       loc == I18N_LOCALE_HI;
+                       loc == I18N_LOCALE_FR || loc == I18N_LOCALE_HI;
     const lv_font_t *faces[3];
     int n = 0;
     if (latin && P->size > KBX_SIZE_XS) faces[n++] = &kbx_lat_28;
@@ -428,7 +350,7 @@ static bool error_tick(bool allowed, bool *retry)
              * what still does not fit ends on a whole word with an ellipsis. */
             static char msg[200];
             strlcpy(msg, i18n_str(error_message(&e)), sizeof(msg) - 4);
-            caption_sanitize(msg, i18n_font(I18N_FONT_20));
+            kbx_caption_sanitize(msg, i18n_font(I18N_FONT_20));
             lv_point_t sz;
             lv_text_get_size(&sz, msg, i18n_font(I18N_FONT_20), 0, 4, P->front_w, LV_TEXT_FLAG_NONE);
             const i18n_font_size_t fs = sz.y > P->front_h ? I18N_FONT_16 : I18N_FONT_20;
@@ -651,6 +573,7 @@ static void scene_timer_cb(lv_timer_t *timer)
     static EXT_RAM_BSS_ATTR char s_cap[CAP_BUF];
     static uint32_t s_cap_seq = UINT32_MAX;
     static int s_cap_info = -1;
+    static bool s_cap_unreadable;      /* letters no face has: the orb stays in front */
     bool front_shown = false;
     if (tr.info) {
         if (s_cap_info != (int)tr.info_id || relocale) {
@@ -680,14 +603,15 @@ static void scene_timer_cb(lv_timer_t *timer)
                  * inside a word. Start on the next whole word instead. */
                 const bool tail_cut = strlen(buf) >= 560;
                 const size_t before_len = strlen(buf);
-                last_sentence(buf);
+                kbx_caption_last_sentence(buf);
                 if (tail_cut && strlen(buf) == before_len) {
                     char *sp = strchr(buf, ' ');
                     if (sp && sp - buf < 32) memmove(buf, sp + 1, strlen(sp + 1) + 1);
                 }
                 const lv_font_t *f = caption_font_for(buf, front_w(), front_h());
                 if (lv_obj_get_style_text_font(s_front, 0) != f) lv_obj_set_style_text_font(s_front, f, 0);
-                caption_sanitize(buf, f);
+                s_cap_unreadable = kbx_caption_unreadable(buf, f);
+                kbx_caption_wrap(buf, sizeof(buf) - 4, f, front_w());
                 caption_fit_h(buf, f, front_w(), front_h(), FRONT_LINES_MAX);
                 strlcpy(s_cap, buf, sizeof(s_cap));
                 if (MONO) {
@@ -701,7 +625,7 @@ static void scene_timer_cb(lv_timer_t *timer)
                 s_cap_seq = seq;
                 s_cap_info = -1;
             }
-            front_shown = true;
+            front_shown = !s_cap_unreadable;
         }
     }
     kbx_set_hidden(MONO ? s_bubble : s_front, !front_shown || err);

@@ -16,6 +16,7 @@ static const char *TAG = "kbx_i18n";
 extern const char *const kbx_i18n_EN[I18N__COUNT];
 extern const char *const kbx_i18n_DE[I18N__COUNT];
 extern const char *const kbx_i18n_ES[I18N__COUNT];
+extern const char *const kbx_i18n_FR[I18N__COUNT];
 extern const char *const kbx_i18n_ZH_HANS[I18N__COUNT];
 extern const char *const kbx_i18n_AR[I18N__COUNT];
 
@@ -44,10 +45,24 @@ const char *i18n_locale_tag(i18n_locale_t locale)
     switch (locale) {
     case I18N_LOCALE_DE: return "de";
     case I18N_LOCALE_ES: return "es";
+    case I18N_LOCALE_FR: return "fr";
     case I18N_LOCALE_ZH_HANS: return "zh-Hans";
     case I18N_LOCALE_AR: return "ar";
     case I18N_LOCALE_HI: return "hi";
     default: return "en";
+    }
+}
+
+const char *i18n_speech_locale(void)
+{
+    switch (s_requested) {
+    case I18N_LOCALE_DE: return "de-DE";
+    case I18N_LOCALE_ES: return "es-ES";
+    case I18N_LOCALE_FR: return "fr-FR";
+    case I18N_LOCALE_ZH_HANS: return "zh-CN";
+    case I18N_LOCALE_AR: return "ar-SA";
+    case I18N_LOCALE_HI: return "hi-IN";
+    default: return "en-US";
     }
 }
 
@@ -64,6 +79,7 @@ static i18n_locale_t parse_tag(const char *tag)
     const char *rest = tag + n;
     if (strcmp(lang, "de") == 0) return I18N_LOCALE_DE;
     if (strcmp(lang, "es") == 0) return I18N_LOCALE_ES;
+    if (strcmp(lang, "fr") == 0) return I18N_LOCALE_FR;
     if (strcmp(lang, "ar") == 0) return I18N_LOCALE_AR;
     if (strcmp(lang, "hi") == 0) return I18N_LOCALE_HI;
     if (strcmp(lang, "zh") == 0) {
@@ -146,6 +162,7 @@ static const char *str_in(i18n_locale_t locale, i18n_id_t id)
     switch (locale) {
     case I18N_LOCALE_DE: s = kbx_i18n_DE[id]; break;
     case I18N_LOCALE_ES: s = kbx_i18n_ES[id]; break;
+    case I18N_LOCALE_FR: s = kbx_i18n_FR[id]; break;
     case I18N_LOCALE_ZH_HANS: s = kbx_i18n_ZH_HANS[id]; break;
     case I18N_LOCALE_AR: s = kbx_i18n_AR[id]; break;
     default: break;
@@ -182,6 +199,6 @@ void i18n_style_label(lv_obj_t *label, i18n_font_size_t size)
 
 void i18n_log_status(void)
 {
-    ESP_LOGI(TAG, "locale=%s rendering=%s (supported: en de es zh-Hans ar; hi renders as en)",
+    ESP_LOGI(TAG, "locale=%s rendering=%s (supported: en de es fr zh-Hans ar; hi renders as en)",
              i18n_locale_tag(s_requested), i18n_locale_tag(effective(s_requested)));
 }

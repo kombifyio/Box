@@ -30,6 +30,7 @@
 #include "c6_sd.h"
 #include "c6_wake.h"
 #include "cloud_auth.h"
+#include "i18n.h"
 #include "net_wifi.h"
 
 static const char *TAG = "kbx";
@@ -168,9 +169,8 @@ static void dispatch(char *line)
         c6_edge_poke();
         ESP_LOGI(TAG, "sync: check-in at the next idle upkeep (within 15 s)");
     } else if (!strncmp(cmd, "lang ", 5)) {
-        const char *l = cmd + 5;
-        c6_voice_set_locale(!strcmp(l, "en") ? "en-US" : !strcmp(l, "de") ? "de-DE" : l);
-        ESP_LOGI(TAG, "locale %s", c6_voice_locale());
+        (void)i18n_set_locale_tag(cmd + 5);
+        i18n_log_status();
     } else if (!strncmp(cmd, "inject more ", 12)) {
         /* KBX inject more <bytes>: the clip for the next follow-up turn of
          * the running test; the sender starts it when the log says

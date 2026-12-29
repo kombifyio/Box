@@ -30,6 +30,7 @@
 #include "cloud_auth.h"
 #include "display_design.h"
 #include "display_profile.h"
+#include "i18n.h"
 #include "net_wifi.h"
 #include "../../components/kbx_ui/ui_list.h"
 #ifndef KBX_PREVIEW_C6
@@ -39,7 +40,6 @@
 #include "env_sensor.h"
 #include "fw_ota.h"
 #include "lan_pair.h"
-#include "i18n.h"
 #include "net_ws.h"
 #include "touch.h"
 #include "ui.h"
@@ -421,10 +421,26 @@ static void scroll_to(int permille)
     run_ms(100);
 }
 
+/* An answer in the language of the screen. */
+static const char *answer(void)
+{
+    switch (i18n_locale()) {
+    case I18N_LOCALE_DE: return "Erledigt. Im Wohnzimmer sind es jetzt 21 °C, die Rollläden in der Küche sind zu.";
+    case I18N_LOCALE_ES: return "Listo. ¿Quieres que también apague la luz del baño?";
+    case I18N_LOCALE_FR: return "C’est fait. Voulez-vous que j’éteigne aussi la lumière de l’entrée ?";
+    case I18N_LOCALE_ZH_HANS: return "客厅的灯已经调到百分之三十。";
+    case I18N_LOCALE_AR: return "تم. هل تريد أن أطفئ ضوء المطبخ أيضًا؟";
+    default: return "Done. It’s 21 °C in the living room – the blinds are closed.";
+    }
+}
+
+/* An answer with a character no face has (U+20BB7): the orb stays in front of it. */
+#define RARE_ANSWER "离这里最近的是𠮷野家。"
+
 #ifdef KBX_PREVIEW_C6
 #include "preview_c6.h"
 #else
-static const char *const LOCALES[] = { "en", "de", "es", "zh-Hans", "ar" };
+static const char *const LOCALES[] = { "en", "de", "es", "fr", "zh-Hans", "ar" };
 
 static void board_start(lv_display_t *d)
 {
@@ -509,6 +525,14 @@ static void frames(const char *dir, const char *loc)
             "Done. The living room is at 30 %. I also closed the blinds in the kitchen "
             "and the hallway because the sun is setting.");
     run_ms(700); SHOT("R-05-speaking");
+
+    reset_state(); host(KBX_HOST_SPEAKING); g_spk = 35; g_speaking = true;
+    caption(NET_WS_CAPTION_OUTPUT, false, answer());
+    run_ms(700); SHOT("R-05b-speaking-own-language");
+
+    reset_state(); host(KBX_HOST_SPEAKING); g_spk = 35; g_speaking = true;
+    caption(NET_WS_CAPTION_OUTPUT, false, RARE_ANSWER);
+    run_ms(700); SHOT("R-05c-speaking-rare-character");
 
     reset_state(); g_conversation = true; host(KBX_HOST_LISTENING); g_mic = 20;
     run_ms(700); SHOT("R-06-conversation");

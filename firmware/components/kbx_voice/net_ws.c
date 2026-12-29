@@ -2265,22 +2265,6 @@ static void handle_ws_text(const char *buf, size_t length)
     cJSON_Delete(root);
 }
 
-/* BCP-47 speech locale for the start frame. The server defaults to en, so
- * German speech was transcribed as English. Uses the requested UI language
- * (hi speaks Hindi even though the display falls back to English). */
-static const char *speech_locale(void)
-{
-    switch (i18n_requested_locale()) {
-    case I18N_LOCALE_DE: return "de-DE";
-    case I18N_LOCALE_ES: return "es-ES";
-    case I18N_LOCALE_ZH_HANS: return "zh-CN";
-    case I18N_LOCALE_AR: return "ar-SA";
-    case I18N_LOCALE_HI: return "hi-IN";
-    case I18N_LOCALE_EN:
-    default: return "en-US";
-    }
-}
-
 /* Gender of the reply voice: the setting, or for auto the selected phrase
  * (a wake hit and a tap both use the phrase selected now). */
 static bool speech_voice_male(void)
@@ -2317,7 +2301,7 @@ static int build_start_locked(char *start_frame, size_t capacity)
 {
     char prov[NET_WS_PROVIDER_MAX];
     strlcpy(prov, s_provider, sizeof(prov));
-    const char *loc = speech_locale();
+    const char *loc = i18n_speech_locale();
     const char *voice = speech_voice();
     char lang[96];
     if (voice) snprintf(lang, sizeof(lang), "\"locale\":\"%s\",\"voice\":\"%s\"", loc, voice);
@@ -2344,16 +2328,24 @@ static int build_start_locked(char *start_frame, size_t capacity)
                 rms_db, s_wake_silent ? ",\"silent\":true" : "");
         }
     }
-    ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s)", loc,
-             voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
-             wakeword_phrase_id(wakeword_get_phrase()));
+    const unsigned prebuf_ms = (unsigned)audio_play_agent_prebuffer_ms();
+    if (s_wake_turn && s_wake_has_acoustic) {
+        ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s, prebuf_ms=%u, wake_rms_db=%d, wake_snr_db=%d)",
+                 loc, voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
+                 wakeword_phrase_id(wakeword_get_phrase()), prebuf_ms,
+                 (int)s_wake_peak_dbfs, (int)s_wake_snr_db);
+    } else {
+        ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s, prebuf_ms=%u)", loc,
+                 voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
+                 wakeword_phrase_id(wakeword_get_phrase()), prebuf_ms);
+    }
     char caps_block[320];
     snprintf(caps_block, sizeof(caps_block),
         ",\"device_capabilities\":{\"audio_in\":{\"codec\":\"pcm16\",\"sample_rate\":16000,\"channels\":1},"
         "\"audio_out\":{\"codec\":\"pcm16\",\"sample_rate\":24000,\"channels\":1},"
         "\"duplex\":\"full_energy\",\"actions\":[\"timer\",\"volume\",\"mute\"],"
         "\"max_local_timers\":8,\"playout_prebuffer_ms\":%u}",
-        (unsigned)audio_play_agent_prebuffer_ms());
+        prebuf_ms);
     if (s_session_agent) { /* only ever set for a Cloud session (bench mock aside) */
         /* No media provider: the server takes the voice model the account
          * (or this device) chose for the bound Companion. The Aura voice is
@@ -4353,7 +4345,7 @@ void net_ws_log_voice(void)
     const char *voice = speech_voice();
     ESP_LOGI(TAG, "assist: voice %s -> %s for %s (phrase %s; KBX voice auto|female|male)",
              k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT], voice ? voice : "server-default",
-             speech_locale(), wakeword_phrase_id(wakeword_get_phrase()));
+             i18n_speech_locale(), wakeword_phrase_id(wakeword_get_phrase()));
 }
 
 bool net_ws_request_active(void)

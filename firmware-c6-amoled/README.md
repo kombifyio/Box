@@ -150,9 +150,27 @@ long hold:
   transcript, never a log) is drawn in front in the 28 px face, the 20 px face
   above 110 characters. It stays 4 s after the turn, then the orb returns.
 - **Failures:** the screen says one sentence in the box's language, never a code;
-  the code is in the serial log. A failed sign-in offers to try again. The
-  sentences the S3 boards have too come from their text table
-  (`firmware/i18n/messages.json`, linked as constants in flash).
+  the code is in the serial log. A failed sign-in offers to try again.
+- **Languages:** English, German, Spanish, French, Simplified Chinese and
+  Arabic, chosen in the language row, in the account or with `KBX lang`. Every
+  text comes from the table of the S3 boards (`firmware/i18n/messages.json`,
+  linked as constants in flash with its fonts), the choice from the same module
+  (`firmware/components/kbx_core/i18n.c`, NVS `kbx_ui/locale`), and it applies
+  without a restart. Arabic settings run from right to left. A box without a
+  stored choice speaks German; one that had a choice from an older firmware
+  (`c6_voice/locale`) keeps it.
+  - Hindi is accepted from the account and spoken, but the screen shows English
+    and the language row does not offer it: LVGL cannot shape Devanagari (see
+    "Display language" in `firmware/README.md`).
+  - Chinese and Arabic sentences use the 20 px face, their fonts have no larger
+    one. The Chinese one has the 6763 characters of GB 2312 and some newer ones
+    ("Display language" in `firmware/README.md`), so what is said is shown as text.
+    A sentence with a character it still lacks is not shown; the orb stays in front
+    and the answer is heard. One longer than about 85 Chinese characters (255 bytes)
+    is shown up to there.
+  - The languages take about 880 KB of the 4 MB app slot (image 3.40 MB) and no
+    RAM worth counting: fonts and texts are read from flash, glyph by glyph and
+    without decompression.
 
 ## Edge-device management
 
@@ -179,7 +197,8 @@ the C6, the same routes, device id derivation and document
   path, now 6 KB) is static.
 - Applied: `wake.enabled`, `wake.phrase` (Kombify, Hey Kombify, Hey Kubi, Hey
   Jarvis as `kombify`, `hey_kombify`, `hey_kubi`, `hey_jarvis`),
-  `assist.max_followups`, `audio.volume`, `locale` (`de`, `en`). Not on this
+  `assist.max_followups`, `audio.volume`, `locale` (`en`, `de`, `es`, `fr`,
+  `zh-Hans`, `ar`, `hi`; see Screen, Languages). Not on this
   board and ignored: sound cues, reply voice, route and the firmware member.
   An invalid value rejects the whole revision and is reported in
   `sync.rejected_revision` and `reject_reason`.
@@ -311,7 +330,7 @@ DTR and RTS low, otherwise it resets the chip):
 | `KBX cloud enroll <ticket>` | USB link from a signed-in SpeechKit desktop, as on the S3 Box (`docs/cdc-protocol.md`) |
 | `KBX hw?`, `KBX version?` | Hardware report `kbx_hw: hw: chip=esp32c6 mac=<factory MAC> board=… image=… match=yes via=image` and `kbx_ota: version: project=… version=… idf=…`, read by the desktop device setup |
 | `KBX talk` | Same as a tap on the orb |
-| `KBX volume <0-100>`, `KBX lang de\|en` | Persisted speaker volume and speech/UI language |
+| `KBX volume <0-100>`, `KBX lang <en\|de\|es\|fr\|zh-Hans\|ar\|hi>` | Persisted speaker volume and speech/UI language |
 | `KBX status`, `KBX heap`, `KBX mic?`, `KBX loop?` | Diagnostics; `loop?` plays a soft 0.4 s tone and reports the mic level |
 | `KBX shot` | Streams the screen; `tools/c6-screenshot.py COM7 out.png` saves it |
 | `KBX inject <bytes> [wake]` | Test turn whose input is raw 16 kHz S16LE mono sent over the port instead of the microphone; with `wake` the clip goes to the wake engine first and its hit starts the turn. The console stays usable between clips (`KBX shot` during the turn) |

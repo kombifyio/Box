@@ -22,7 +22,7 @@ if(CONFIG_KBX_MARK_186)
 endif()
 
 idf_component_register(
-    SRCS "ui_scene.c" "ui_overlays.c" "ui_settings.c" "ui_list.c" "ui_lan_pair.c" "ui_style.c" "aura_orb.c" "display_profile.c" "panel.c" "talk_action.c"
+    SRCS "ui_scene.c" "caption.c" "ui_overlays.c" "ui_settings.c" "ui_list.c" "ui_lan_pair.c" "ui_style.c" "aura_orb.c" "display_profile.c" "panel.c" "talk_action.c"
          ${kbx_ui_srcs}
          "assets/kombify_rosette_104.c"
          "assets/fonts/kbx_lat_14.c" "assets/fonts/kbx_lat_16.c" "assets/fonts/kbx_lat_18.c" "assets/fonts/kbx_lat_20.c" "assets/fonts/kbx_lat_28.c"

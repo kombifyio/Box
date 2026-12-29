@@ -42,7 +42,7 @@
  *     assist.sound_cue_style ("chime" | "pop" | "glass" | "bell", optional, default
  *     "chime"): listening earcons (KBX sound cues). The reported part lists
  *     the offered styles in assist.sound_cue_styles.
- *   - audio.volume (0-100) and locale ("en" | "de" | "es" | "zh-Hans" |
+ *   - audio.volume (0-100) and locale ("en" | "de" | "es" | "fr" | "zh-Hans" |
  *     "ar" | "hi"), both optional, use the existing setters
  *     (audio_set_volume, i18n_set_locale_tag). An assist.route left in an
  *     older document is ignored: the voice route follows the account
