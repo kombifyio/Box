@@ -82,6 +82,11 @@ typedef enum {
 void wakeword_note_verdict(wake_verdict_t verdict);
 /* Nonblocking; persistence and model load run on the detector task. */
 esp_err_t wakeword_set_enabled(bool enabled);
+/* Temporarily pause the wake engine (e.g. during firmware update) and free its
+ * memory without changing the persisted on/off setting. Waits up to timeout_ms
+ * until any active engine has stopped; wakeword_resume() lets it rebuild. */
+void wakeword_suspend(uint32_t timeout_ms);
+void wakeword_resume(void);
 void wakeword_set_test_mode(bool on);
 /* 0 = no hand-set cutoff (clears the stored one; the sensitivity rules); otherwise
  * 0.50 ... 0.999 (higher = fewer false accepts). Per phrase and model; microWakeWord quantizes it to the model's uint8 output. */

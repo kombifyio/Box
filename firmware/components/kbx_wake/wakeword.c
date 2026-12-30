@@ -188,6 +188,7 @@ static const char *const k_cost_keys[] = { "cost_espsr", "cost_mww" };
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_task;
 static volatile bool s_enabled;
+static volatile bool s_suspended;
 static volatile bool s_ready;
 static volatile bool s_listening;
 static volatile bool s_test;
@@ -293,6 +294,7 @@ static int64_t s_ease_saved_us = -LEARN_SAVE_US;
 /* Stage-two verdict bookkeeping: the last candidate's score, standalone cutoff
  * and whether it followed a near miss; the server's verdict arrives later. */
 static volatile bool s_verdict_open;
+static volatile bool s_verdict_learn;
 static volatile bool s_verdict_after_near;
 static volatile float s_verdict_score, s_verdict_cutoff;
 static volatile uint32_t s_stat_hits, s_stat_near, s_stat_verified, s_stat_rejected;
@@ -451,6 +453,7 @@ static bool may_observe(void)
 /* NULL when the engine may be built now, else what it waits for. */
 static const char *start_gate(void)
 {
+    if (s_suspended || fw_ota_is_busy()) return "firmware update";
     int64_t up = esp_timer_get_time();
     if (up < START_UPTIME_US) return "20 s uptime";
     if (net_ws_tls_busy()) return "TLS handshake";
@@ -667,16 +670,18 @@ void wakeword_note_verdict(wake_verdict_t verdict)
 {
     if (!s_verdict_open) return;
     s_verdict_open = false;
+    const bool do_learn = s_verdict_learn;
+    s_verdict_learn = false;
     const bool after_near = s_verdict_after_near;
     s_verdict_after_near = false;
     if (verdict == WAKE_VERDICT_IGNORED) return;
     const float score = s_verdict_score, cutoff = s_verdict_cutoff;
     if (verdict == WAKE_VERDICT_MATCHED) {
         ++s_stat_verified;
-        if (score < cutoff || after_near) learn(EASE_LEARN_STEP);
+        if (do_learn && (score < cutoff || after_near)) learn(EASE_LEARN_STEP);
     } else {
         ++s_stat_rejected;
-        if (score >= cutoff) learn(-EASE_LEARN_STEP);
+        if (do_learn && score >= cutoff) learn(-EASE_LEARN_STEP);
     }
 }
 
@@ -1104,6 +1109,7 @@ static void detector_task(void *arg)
             s_ease = load_ease(pending);
             s_ease_dirty = false;
             s_verdict_open = false;
+            s_verdict_learn = false;
             s_internal_cost = 0;   /* re-measured for this model */
             s_retry_at_us = 0;
             nvs_put_u8(NVS_KEY_PHRASE, (uint8_t)pending);
@@ -1135,7 +1141,8 @@ static void detector_task(void *arg)
             persist_threshold();
             if ((e.model || e.mww) && s_ready) apply_cutoff(&e);
         }
-        if (s_enabled && !engine_built(&e)) {
+        const bool want_engine = s_enabled && !s_suspended && !fw_ota_is_busy();
+        if (want_engine && !engine_built(&e)) {
             const char *wait = esp_timer_get_time() < s_retry_at_us ? s_wait : start_gate();
             if (wait) {
                 if (wait != s_wait) ESP_LOGI(TAG, "wake: start waits for %s", wait);
@@ -1188,11 +1195,17 @@ static void detector_task(void *arg)
                 if (!s_preroll)
                     ESP_LOGW(TAG, "wake: no PSRAM for the pre-roll; candidates start their turn without it");
             }
-        } else if (!s_enabled && engine_built(&e)) {
+        } else if (!want_engine && engine_built(&e)) {
             engine_destroy(&e);
             if (armed_since) nvs_put_u8(NVS_KEY_ARM, 0);
             armed_since = 0;
-            ESP_LOGI(TAG, "wake word off");
+            if (!s_enabled) {
+                s_wait = NULL;
+                ESP_LOGI(TAG, "wake word off");
+            } else {
+                s_wait = "firmware update";
+                ESP_LOGI(TAG, "wake: paused for firmware update");
+            }
         }
         int64_t now = esp_timer_get_time();
         if (!engine_built(&e)) {
@@ -1418,12 +1431,11 @@ static void detector_task(void *arg)
             if (started) {
                 ++s_hits_started;
                 if (candidate) {
-                    if (!is_secondary) {
-                        s_verdict_score = mean;
-                        s_verdict_cutoff = standalone_cutoff_for(hit_idx);
-                        s_verdict_after_near = after_near;
-                        s_verdict_open = true;
-                    }
+                    s_verdict_score = mean;
+                    s_verdict_cutoff = standalone_cutoff_for(hit_idx);
+                    s_verdict_after_near = !is_secondary && after_near;
+                    s_verdict_learn = !is_secondary;
+                    s_verdict_open = true;
                     ++s_cand_count;
                     ++s_candidates;
                 }
@@ -1560,6 +1572,23 @@ esp_err_t wakeword_set_enabled(bool enabled)
     s_store_on = enabled ? 1 : 0;
     xTaskNotifyGive(s_task);
     return ESP_OK;
+}
+
+void wakeword_suspend(uint32_t timeout_ms)
+{
+    s_suspended = true;
+    if (s_task) xTaskNotifyGive(s_task);
+    const int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    while (s_ready && esp_timer_get_time() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+void wakeword_resume(void)
+{
+    s_suspended = false;
+    s_retry_at_us = 0;
+    if (s_task) xTaskNotifyGive(s_task);
 }
 
 void wakeword_set_test_mode(bool on)

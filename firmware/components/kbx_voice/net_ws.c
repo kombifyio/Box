@@ -2329,15 +2329,18 @@ static int build_start_locked(char *start_frame, size_t capacity)
         }
     }
     const unsigned prebuf_ms = (unsigned)audio_play_agent_prebuffer_ms();
+    const char *log_phrase = (s_wake_turn && s_wake_phrase[0])
+                                 ? s_wake_phrase
+                                 : wakeword_phrase_id(wakeword_get_phrase());
     if (s_wake_turn && s_wake_has_acoustic) {
         ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s, prebuf_ms=%u, wake_rms_db=%d, wake_snr_db=%d)",
                  loc, voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
-                 wakeword_phrase_id(wakeword_get_phrase()), prebuf_ms,
+                 log_phrase, prebuf_ms,
                  (int)s_wake_peak_dbfs, (int)s_wake_snr_db);
     } else {
         ESP_LOGI(TAG, "start: locale=%s voice=%s (assist.voice=%s, phrase=%s, prebuf_ms=%u)", loc,
                  voice ? voice : "server-default", k_voice_ids[s_voice_setting % NET_WS_VOICE_COUNT],
-                 wakeword_phrase_id(wakeword_get_phrase()), prebuf_ms);
+                 log_phrase, prebuf_ms);
     }
     char caps_block[320];
     snprintf(caps_block, sizeof(caps_block),

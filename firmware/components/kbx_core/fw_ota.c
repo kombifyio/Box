@@ -35,6 +35,7 @@
 #include "fw_update_manifest.h"
 #include "net_wifi.h"
 #include "net_ws.h"
+#include "wakeword.h"
 
 static const char *TAG = "kbx_ota";
 
@@ -284,6 +285,7 @@ static bool pause_voice(bool release_wifi)
         return true;
     }
     net_ws_suspend();
+    wakeword_suspend(2000);
     box_status_set(KBX_HOST_THINKING);
     if (release_wifi) {
         net_wifi_release_ram();
@@ -502,7 +504,123 @@ static esp_http_client_handle_t release_open(const char *url, release_http_t *st
 
 static void release_voice(void)
 {
-    if (!kbx_board_mismatch()) net_ws_resume();
+    if (!kbx_board_mismatch()) {
+        net_ws_resume();
+        wakeword_resume();
+    }
+}
+
+/* HTTP OTA runs TLS on a 16 KiB PSRAM stack so it never needs a 16 KiB
+ * contiguous block of internal RAM, while every SPI flash / esp_ota_* call
+ * executes on a small internal-RAM writer task (4-5 KiB). */
+typedef enum {
+    OTA_FLASH_NONE = 0,
+    OTA_FLASH_CONFIRM,
+    OTA_FLASH_WRITE,
+    OTA_FLASH_END,
+    OTA_FLASH_ABORT,
+    OTA_FLASH_READ_DESC,
+    OTA_FLASH_SET_BOOT,
+    OTA_FLASH_EXIT,
+} ota_flash_op_t;
+
+typedef struct {
+    StaticSemaphore_t go_mem;
+    StaticSemaphore_t done_mem;
+    SemaphoreHandle_t go;
+    SemaphoreHandle_t done;
+    ota_flash_op_t op;
+    const uint8_t *data;
+    size_t len;
+    const esp_partition_t *part;
+    esp_app_desc_t *desc;
+    esp_err_t res;
+} ota_flash_ctx_t;
+
+static ota_flash_ctx_t s_flash;
+
+static void ota_flash_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_flash.go, portMAX_DELAY);
+        const ota_flash_op_t op = s_flash.op;
+        if (op == OTA_FLASH_EXIT) {
+            xSemaphoreGive(s_flash.done);
+            vTaskDelete(NULL);
+            return;
+        }
+        esp_err_t err = ESP_OK;
+        switch (op) {
+        case OTA_FLASH_CONFIRM:
+            confirm_running_if_pending();
+            break;
+        case OTA_FLASH_WRITE:
+            err = sink_write(s_flash.data, s_flash.len);
+            break;
+        case OTA_FLASH_END:
+            err = sink_end();
+            break;
+        case OTA_FLASH_ABORT:
+            sink_abort();
+            break;
+        case OTA_FLASH_READ_DESC: {
+            esp_app_desc_t tmp;
+            err = esp_ota_get_partition_description(s_flash.part, &tmp);
+            if (err == ESP_OK && s_flash.desc) *s_flash.desc = tmp;
+            break;
+        }
+        case OTA_FLASH_SET_BOOT:
+            err = esp_ota_set_boot_partition(s_flash.part);
+            break;
+        default:
+            err = ESP_ERR_INVALID_ARG;
+            break;
+        }
+        s_flash.res = err;
+        xSemaphoreGive(s_flash.done);
+    }
+}
+
+static bool ota_flash_start(void)
+{
+    s_flash.go = xSemaphoreCreateBinaryStatic(&s_flash.go_mem);
+    s_flash.done = xSemaphoreCreateBinaryStatic(&s_flash.done_mem);
+    const uint32_t stacks[] = { 5120, 4096 };
+    for (size_t i = 0; i < sizeof(stacks) / sizeof(stacks[0]); i++) {
+        if (xTaskCreate(ota_flash_task, "kbx_ota_flash", stacks[i], NULL, 5, NULL) == pdPASS) {
+            ESP_LOGI(TAG, "task kbx_ota_flash stack=%u heap_int=%u largest=%u",
+                     (unsigned)stacks[i],
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            return true;
+        }
+    }
+    ESP_LOGE(TAG, "task kbx_ota_flash create failed heap_int=%u largest=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    return false;
+}
+
+static esp_err_t ota_flash_call(ota_flash_op_t op, const uint8_t *data, size_t len,
+                                const esp_partition_t *part, esp_app_desc_t *desc)
+{
+    s_flash.op = op;
+    s_flash.data = data;
+    s_flash.len = len;
+    s_flash.part = part;
+    s_flash.desc = desc;
+    s_flash.res = ESP_FAIL;
+    xSemaphoreGive(s_flash.go);
+    xSemaphoreTake(s_flash.done, portMAX_DELAY);
+    return s_flash.res;
+}
+
+static void ota_flash_stop(void)
+{
+    s_flash.op = OTA_FLASH_EXIT;
+    xSemaphoreGive(s_flash.go);
+    xSemaphoreTake(s_flash.done, portMAX_DELAY);
 }
 
 static void update_fail(const char *why)
@@ -521,11 +639,14 @@ static void http_task(void *arg)
     psa_hash_operation_t hash = PSA_HASH_OPERATION_INIT;
     uint8_t *chunk = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     release_http_t *redirect = heap_caps_calloc(1, sizeof(*redirect), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool flash_started = false;
     const char *failure = "no-mem";
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part || s_manifest.size > part->size) { failure = "image-size"; goto fail; }
     if (strcmp(s_manifest.board, kbx_board_effective_id())) { failure = "board-mismatch"; goto fail; }
     if (!chunk || !redirect) goto fail;
+    if (!ota_flash_start()) { failure = "task-memory"; goto fail; }
+    flash_started = true;
     client = release_open(s_url, redirect);
     failure = "download-unavailable";
     if (!client) goto fail;
@@ -534,7 +655,7 @@ static void http_task(void *arg)
     if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&hash, PSA_ALG_SHA_256) != PSA_SUCCESS) {
         failure = "sha256-init"; goto fail;
     }
-    confirm_running_if_pending();
+    (void)ota_flash_call(OTA_FLASH_CONFIRM, NULL, 0, NULL, NULL);
     /* The manifest named this board; an image that carries a marker must
      * agree with it (releases before the marker carry none). */
     sink_reset(part, false);
@@ -546,7 +667,7 @@ static void http_task(void *arg)
         int n = esp_http_client_read(client, (char *)chunk, want);
         if (n <= 0) { failure = "incomplete-image"; goto fail; }
         if (psa_hash_update(&hash, chunk, n) != PSA_SUCCESS) { failure = "sha256-update"; goto fail; }
-        esp_err_t werr = sink_write(chunk, (size_t)n);
+        esp_err_t werr = ota_flash_call(OTA_FLASH_WRITE, chunk, (size_t)n, NULL, NULL);
         if (werr == ESP_ERR_INVALID_VERSION) { failure = s_sink.refused; goto fail; }
         if (werr != ESP_OK) { failure = s_sink.handle ? "flash-write" : "ota-begin"; goto fail; }
         got += (size_t)n;
@@ -562,37 +683,51 @@ static void http_task(void *arg)
         failure = "sha256-mismatch"; goto fail;
     }
     set_phase(OTA_PHASE_FINISH, "validate");
-    esp_err_t end = sink_end();
+    esp_err_t end = ota_flash_call(OTA_FLASH_END, NULL, 0, NULL, NULL);
     if (end != ESP_OK) { failure = "invalid-image"; goto fail; }
     esp_app_desc_t incoming;
-    if (esp_ota_get_partition_description(part, &incoming) != ESP_OK ||
+    if (ota_flash_call(OTA_FLASH_READ_DESC, NULL, 0, part, &incoming) != ESP_OK ||
         strcmp(incoming.project_name, "kombify_box") ||
         strcmp(incoming.version, s_manifest.version) ||
         memcmp(incoming.app_elf_sha256, s_manifest.elf_sha256, 32)) {
         failure = "image-identity"; goto fail;
     }
-    if (esp_ota_set_boot_partition(part) != ESP_OK) { failure = "boot-selection"; goto fail; }
+    if (ota_flash_call(OTA_FLASH_SET_BOOT, NULL, 0, part, NULL) != ESP_OK) {
+        failure = "boot-selection"; goto fail;
+    }
+    ota_flash_stop();
     esp_http_client_cleanup(client);
     psa_hash_abort(&hash);
     free(chunk); free(redirect);
     reboot_into_new_image();
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
     return;
 fail:
-    sink_abort();
+    if (flash_started) {
+        (void)ota_flash_call(OTA_FLASH_ABORT, NULL, 0, NULL, NULL);
+        ota_flash_stop();
+    }
     if (client) esp_http_client_cleanup(client);
     psa_hash_abort(&hash);
     free(chunk); free(redirect);
     update_fail(failure);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
 }
 
 static bool spawn_ota_task(TaskFunction_t fn, const char *name)
 {
-    /* TLS needs the same 16 KiB budget as cloud_auth. Once voice closes the
-     * internal heap can carry it; never retry TLS on a smaller stack. */
+    /* TLS needs the same 16 KiB budget as cloud_auth; place it in PSRAM so
+     * OTA never requires a 16 KiB contiguous internal block while flash ops
+     * run on the small internal-RAM kbx_ota_flash helper. */
     if (fn == http_task) {
-        return xTaskCreate(fn, name, 16384, NULL, 5, NULL) == pdPASS;
+        if (xTaskCreateWithCaps(fn, name, 16384, NULL, 5, NULL, MALLOC_CAP_SPIRAM) == pdPASS) {
+            return true;
+        }
+        ESP_LOGE(TAG, "task %s create failed psram=%u heap_int=%u largest=%u", name,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return false;
     }
     /* Internal RAM only: flash ops unmap PSRAM stacks (WDT after ota-begin).
      * Idle heap_int is ~13 KB, so 10 KB often fails to allocate. CDC needs
