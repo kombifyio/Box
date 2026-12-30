@@ -126,6 +126,8 @@ static const phrase_t k_phrases[] = {
 };
 #define PHRASE_COUNT ((int)(sizeof(k_phrases) / sizeof(k_phrases[0])))
 #define NVS_KEY_PHRASE     "phrase_v1"
+#define NVS_KEY_PHRASE2    "phrase2_v1"
+#define PHRASE2_NONE_NVS   0xFFU
 #define NVS_NS             "kbx_wake"
 #define NVS_KEY_ON         "on_v2"
 #define NVS_KEY_ARM        "arm_v2"   /* set while a fresh engine is unproven */
@@ -195,6 +197,9 @@ static volatile int8_t s_store_on = -1; /* -1 none, else persist on=0/1 on the t
 static volatile bool s_store_thr;
 static volatile int s_phrase;           /* index into k_phrases */
 static volatile int s_phrase_pending = -1; /* switch requested, applied on the task */
+static volatile int s_phrase2 = -1;     /* optional secondary mww phrase, -1 = off */
+static volatile int s_phrase2_pending = -2; /* -2 = none, -1 = off, >=0 = phrase index */
+static volatile bool s_phrase2_explicit;    /* true once phrase2_v1 is stored in NVS */
 static const char *volatile s_wait;     /* start gate the engine waits for */
 static const char *s_held;              /* why this boot does not start it */
 static volatile int64_t s_retry_at_us;  /* no start attempt before this */
@@ -257,6 +262,7 @@ static uint32_t s_engine_cost[2];      /* measured, per wake_engine_t, persisted
 static int16_t *s_preroll;
 static size_t s_preroll_n;
 static float s_applied_cutoff;
+static float s_applied_cutoff2;
 
 /* Adaptive sensitivity (speechkit.box_settings.v1 wake.sensitivity, wake.adaptive).
  * The standalone cutoff is sigmoid(logit(base) - SENS_STEP * sensitivity - ease),
@@ -479,6 +485,7 @@ typedef struct {
     const esp_wn_iface_t *wn;
     model_iface_data_t *model;   /* ESP-SR engine */
     mww_t *mww;                  /* microWakeWord engine */
+    int mww_secondary_phrase;    /* k_phrases index in mww slot 1, or -1 */
     audio_observer_t *observer;
     int16_t *chunk;
     int fill;
@@ -530,48 +537,100 @@ static const char *engine_name(wake_engine_t engine)
     return engine == WAKE_ENGINE_MWW ? "mww" : "esp-sr";
 }
 
-/* The phrase's own cutoff: the manifest's (mww) or the phrase default / the
- * model's own (ESP-SR; 0 until the engine has read it). */
-static float base_cutoff(void)
+static int default_primary_phrase(void)
 {
-    const float def = k_phrases[s_phrase].default_thr;
-    return def > 0.0f ? def : s_model_threshold;
+#if CONFIG_SPIRAM
+    for (int i = 0; i < PHRASE_COUNT; i++) {
+        if (strcmp(k_phrases[i].id, "kombify") == 0) return i;
+    }
+#endif
+    return 0;
 }
 
-/* The standalone cutoff (no server verdict): a hand-set threshold, else the
- * base shifted by the account's sensitivity and the learned offset. 0 = the
- * engine's own (ESP-SR before it is built). */
-static float standalone_cutoff(void)
+/* Default complementary secondary wakeword on PSRAM boards (ESP32-S3) when no
+ * explicit phrase2_v1 or wake.shortcuts override is stored yet:
+ *   kombify <-> hey_kubi (and any other MWW primary pairs with hey_kubi).
+ * Non-PSRAM boards or ESP-SR primary default to single-model (-1). */
+static int default_secondary_for(int primary_idx)
 {
-    if (s_threshold > 0.0f) return s_threshold;
-    const float base = base_cutoff();
+#if CONFIG_SPIRAM
+    if (primary_idx < 0 || primary_idx >= PHRASE_COUNT) return -1;
+    if (k_phrases[primary_idx].engine != WAKE_ENGINE_MWW) return -1;
+    const char *want = strcmp(k_phrases[primary_idx].id, "hey_kubi") == 0 ? "kombify" : "hey_kubi";
+    for (int i = 0; i < PHRASE_COUNT; i++) {
+        if (strcmp(k_phrases[i].id, want) == 0 && k_phrases[i].engine == WAKE_ENGINE_MWW) {
+            return i;
+        }
+    }
+#else
+    (void)primary_idx;
+#endif
+    return -1;
+}
+
+/* A phrase's own cutoff: the manifest's (mww) or the phrase default / the
+ * model's own (ESP-SR; 0 until the engine has read it). */
+static float base_cutoff_for(int phrase_idx)
+{
+    if (phrase_idx < 0 || phrase_idx >= PHRASE_COUNT) return 0.0f;
+    const float def = k_phrases[phrase_idx].default_thr;
+    return def > 0.0f ? def : (phrase_idx == s_phrase ? s_model_threshold : 0.0f);
+}
+
+static float base_cutoff(void)
+{
+    return base_cutoff_for(s_phrase);
+}
+
+/* The standalone cutoff (no server verdict): for the primary phrase a hand-set
+ * threshold wins, else the base shifted by the account's sensitivity and (for
+ * primary) the learned offset. 0 = the engine's own (ESP-SR before it is built). */
+static float standalone_cutoff_for(int phrase_idx)
+{
+    if (phrase_idx < 0 || phrase_idx >= PHRASE_COUNT) return 0.0f;
+    const bool is_primary = (phrase_idx == s_phrase);
+    if (is_primary && s_threshold > 0.0f) return s_threshold;
+    const float base = base_cutoff_for(phrase_idx);
     const int sens = s_sens;
-    const float ease = s_adaptive ? s_ease : 0.0f;
+    const float ease = (is_primary && s_adaptive) ? s_ease : 0.0f;
     if (base <= 0.0f || (sens == 0 && ease == 0.0f)) return base;
     float c = sigmoid_f(logit_f(base) - SENS_STEP * (float)sens - ease);
     return c < CUTOFF_MIN ? CUTOFF_MIN : c > CUTOFF_MAX ? CUTOFF_MAX : c;
 }
 
-/* The stage-one candidate cutoff (two-stage wake word): the phrase's candidate
- * baseline shifted by a bounded share of the account's sensitivity and learned
- * offset so sensitivity and adaptation reach stage one without flooding the
- * hourly server verification budget. 0 when the phrase has no candidate stage. */
-static float candidate_cutoff(void)
+static float standalone_cutoff(void)
 {
-    const float base = k_phrases[s_phrase].candidate;
+    return standalone_cutoff_for(s_phrase);
+}
+
+/* The stage-one candidate cutoff (two-stage wake word): the phrase's candidate
+ * baseline shifted by a bounded share of the account's sensitivity and (for
+ * primary) learned offset so sensitivity and adaptation reach stage one without
+ * flooding the hourly server verification budget. 0 when the phrase has no
+ * candidate stage. */
+static float candidate_cutoff_for(int phrase_idx)
+{
+    if (phrase_idx < 0 || phrase_idx >= PHRASE_COUNT) return 0.0f;
+    const float base = k_phrases[phrase_idx].candidate;
     if (base <= 0.0f) return 0.0f;
-    const float standalone = standalone_cutoff();
+    const bool is_primary = (phrase_idx == s_phrase);
+    const float standalone = standalone_cutoff_for(phrase_idx);
     const float hi = standalone > 0.0f ? fminf(CAND_CUTOFF_MAX, standalone) : CAND_CUTOFF_MAX;
-    if (s_threshold > 0.0f) {
+    if (is_primary && s_threshold > 0.0f) {
         return base > hi ? hi : base;
     }
     const int sens = s_sens;
-    const float ease = s_adaptive ? s_ease : 0.0f;
+    const float ease = (is_primary && s_adaptive) ? s_ease : 0.0f;
     float c = base;
     if (sens != 0 || ease != 0.0f) {
         c = sigmoid_f(logit_f(base) - CAND_SENS_STEP * (float)sens - 0.5f * ease);
     }
     return c < CAND_CUTOFF_MIN ? CAND_CUTOFF_MIN : c > hi ? hi : c;
+}
+
+static float candidate_cutoff(void)
+{
+    return candidate_cutoff_for(s_phrase);
 }
 
 /* One learning step on the offset (positive = react more easily). Only when the
@@ -650,9 +709,10 @@ static void track_near_miss(engine_t *e, bool hit, bool candidate, int64_t now)
 /* Two-stage wake word, stage one: the phrase's low candidate cutoff counts
  * only where the server verifies the candidate and the hourly budget allows.
  * A test-mode run measures the engine alone, so it keeps the manifest cutoff. */
-static bool candidate_mode(void)
+static bool candidate_mode_for(int phrase_idx)
 {
-    const float cutoff = k_phrases[s_phrase].candidate;
+    if (phrase_idx < 0 || phrase_idx >= PHRASE_COUNT) return false;
+    const float cutoff = k_phrases[phrase_idx].candidate;
     if (cutoff <= 0.0f || s_test || !net_ws_wake_verifies()) return false;
     int64_t now = esp_timer_get_time();
     if (now - s_cand_window_us > CANDIDATE_HOUR_US) {
@@ -660,6 +720,11 @@ static bool candidate_mode(void)
         s_cand_count = 0;
     }
     return s_cand_count < CANDIDATES_PER_HOUR;
+}
+
+static bool candidate_mode(void)
+{
+    return candidate_mode_for(s_phrase);
 }
 
 /* True when an AEC board is currently playing a reply or in an active
@@ -671,16 +736,17 @@ static bool barge_window(void)
         (audio_is_speaking() || !audio_play_agent_idle() || net_ws_conversation_active());
 }
 
-/* The cutoff the detector should run now. */
-static float cutoff_now(void)
+/* The cutoff the detector should run now for a given phrase. */
+static float cutoff_now_for(int phrase_idx)
 {
-    const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
+    const float local_bar = fmaxf(base_cutoff_for(phrase_idx), standalone_cutoff_for(phrase_idx));
     if (barge_window() && local_bar > 0.0f) return local_bar;
-    return candidate_mode() ? candidate_cutoff() : standalone_cutoff();
+    return candidate_mode_for(phrase_idx) ? candidate_cutoff_for(phrase_idx)
+                                          : standalone_cutoff_for(phrase_idx);
 }
 
-/* Follow a changed server state or phrase in the running engine. Called from
- * the detector loop; a no-op while the value is unchanged. */
+/* Follow a changed server state, sensitivity or phrase in the running engine.
+ * Called from the detector loop; a no-op while the values are unchanged. */
 static void apply_cutoff(engine_t *e)
 {
     if (e->model) {
@@ -695,16 +761,27 @@ static void apply_cutoff(engine_t *e)
     }
     if (!e->mww) return;
     const bool barge = barge_window();
-    const bool candidate = !barge && candidate_mode();
-    const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
-    const float cutoff = barge && local_bar > 0.0f ? local_bar
-                       : candidate ? candidate_cutoff() : standalone_cutoff();
-    if (s_applied_cutoff == cutoff) return;
-    s_applied_cutoff = cutoff;
-    mww_set_cutoff(e->mww, cutoff);
-    ESP_LOGI(TAG, "wake: \"%s\" cutoff %.3f (%s)", k_phrases[s_phrase].phrase,
-             (double)cutoff, barge ? "barge-in standalone"
-                           : candidate ? "candidate, the server verifies" : "local only");
+    const bool candidate0 = !barge && candidate_mode_for(s_phrase);
+    const float cutoff0 = cutoff_now_for(s_phrase);
+    if (s_applied_cutoff != cutoff0) {
+        s_applied_cutoff = cutoff0;
+        mww_set_cutoff_slot(e->mww, 0, cutoff0);
+        ESP_LOGI(TAG, "wake: \"%s\" cutoff %.3f (%s)", k_phrases[s_phrase].phrase,
+                 (double)cutoff0, barge ? "barge-in standalone"
+                               : candidate0 ? "candidate, the server verifies" : "local only");
+    }
+    if (e->mww_secondary_phrase >= 0) {
+        const int p2 = e->mww_secondary_phrase;
+        const bool candidate1 = !barge && candidate_mode_for(p2);
+        const float cutoff1 = cutoff_now_for(p2);
+        if (s_applied_cutoff2 != cutoff1) {
+            s_applied_cutoff2 = cutoff1;
+            mww_set_cutoff_slot(e->mww, 1, cutoff1);
+            ESP_LOGI(TAG, "wake: \"%s\" [secondary] cutoff %.3f (%s)", k_phrases[p2].phrase,
+                     (double)cutoff1, barge ? "barge-in standalone"
+                                   : candidate1 ? "candidate, the server verifies" : "local only");
+        }
+    }
 }
 
 /* MWW runs on unboosted 1x audio (s_mww_gain default 1) while live capture uses
@@ -748,6 +825,7 @@ static void engine_destroy(engine_t *e)
     audio_observer_destroy_16k(e->observer);
     heap_caps_free(e->chunk);
     memset(e, 0, sizeof(*e));
+    e->mww_secondary_phrase = -1;
 }
 
 static esp_err_t engine_create(engine_t *e)
@@ -755,6 +833,7 @@ static esp_err_t engine_create(engine_t *e)
     static srmodel_list_t *s_models;
     const phrase_t *ph = &k_phrases[s_phrase];
     char *s_name = NULL;
+    e->mww_secondary_phrase = -1;
     if (ph->engine == WAKE_ENGINE_MWW && (ph->mww < 0 || ph->mww >= (int)(sizeof(k_mww) / sizeof(k_mww[0])))) {
         return ESP_ERR_NOT_SUPPORTED;
     }
@@ -778,10 +857,35 @@ static esp_err_t engine_create(engine_t *e)
         };
         s_model_threshold = ph->default_thr;
         step("mww create");
-        err = mww_create(&md, cutoff_now(), &e->mww);
+        const float c0 = cutoff_now_for(s_phrase);
+        err = mww_create(&md, c0, &e->mww);
         step("mww created");
         if (err == ESP_OK) {
-            s_applied_cutoff = cutoff_now();
+            s_applied_cutoff = c0;
+            const int p2 = s_phrase2;
+            if (p2 >= 0 && p2 != s_phrase && p2 < PHRASE_COUNT &&
+                k_phrases[p2].engine == WAKE_ENGINE_MWW &&
+                k_phrases[p2].mww >= 0 &&
+                k_phrases[p2].mww < (int)(sizeof(k_mww) / sizeof(k_mww[0]))) {
+                const mww_src_t *src2 = &k_mww[k_phrases[p2].mww];
+                const mww_model_t md2 = {
+                    .model = src2->start,
+                    .model_size = (size_t)(src2->end - src2->start),
+                    .arena_size = src2->arena,
+                    .window = src2->window,
+                };
+                int slot2 = -1;
+                const float c2 = cutoff_now_for(p2);
+                esp_err_t err2 = mww_add_model(e->mww, &md2, c2, &slot2);
+                if (err2 == ESP_OK) {
+                    e->mww_secondary_phrase = p2;
+                    s_applied_cutoff2 = c2;
+                } else {
+                    e->mww_secondary_phrase = -1;
+                    ESP_LOGW(TAG, "wake: secondary \"%s\" attach failed (%s); primary \"%s\" continues alone",
+                             k_phrases[p2].phrase, esp_err_to_name(err2), ph->phrase);
+                }
+            }
             e->observer = audio_observer_create_16k();
             if (!e->observer) err = ESP_ERR_NO_MEM;
             /* dev21: no 14x uplink boost into the frontend. ESPHome feeds
@@ -857,7 +961,16 @@ out:
         }
     }
     s_psram_cost = ps0 > ps1 ? (uint32_t)(ps0 - ps1) : 0;
-    if (e->mww) {
+    if (e->mww && e->mww_secondary_phrase >= 0) {
+        const phrase_t *ph2 = &k_phrases[e->mww_secondary_phrase];
+        ESP_LOGI(TAG, "\"%s\" + \"%s\" ready: mww %s+%s arena=%u B (used %u) "
+                 "threshold=%.3f/%.3f (model %.3f/%.3f) heap internal=-%u B (free %u) psram=-%u B (free %u)",
+                 ph->phrase, ph2->phrase, ph->model, ph2->model,
+                 (unsigned)mww_arena_size(e->mww), (unsigned)mww_arena_used(e->mww),
+                 (double)standalone_cutoff_for(s_phrase), (double)standalone_cutoff_for(e->mww_secondary_phrase),
+                 (double)s_model_threshold, (double)ph2->default_thr,
+                 (unsigned)s_internal_cost, (unsigned)int1, (unsigned)s_psram_cost, (unsigned)ps1);
+    } else if (e->mww) {
         ESP_LOGI(TAG, "\"%s\" ready: mww %s (%u B) arena=%u B (used %u) window=%d "
                  "threshold=%.3f (model %.3f) heap internal=-%u B (free %u) psram=-%u B (free %u)",
                  ph->phrase, ph->model, (unsigned)(k_mww[ph->mww].end - k_mww[ph->mww].start),
@@ -908,8 +1021,10 @@ static void log_summary(void)
              (int)(s_lost_at_us / 1000000),
              (unsigned)(s_gap_max_us / 1000), (unsigned)(s_first_detect_us / 1000),
              (unsigned)s_internal_cost, (unsigned)s_psram_cost);
-    ESP_LOGI(TAG, "wake: phrase=%s engine=%s internal free=%u largest=%u min=%u psram free=%u stack free=%u reset=%s%s%s err=%s",
-             k_phrases[s_phrase].id, engine_name(k_phrases[s_phrase].engine),
+    const int p2 = wakeword_get_secondary_phrase();
+    ESP_LOGI(TAG, "wake: phrase=%s%s%s engine=%s internal free=%u largest=%u min=%u psram free=%u stack free=%u reset=%s%s%s err=%s",
+             k_phrases[s_phrase].id, p2 >= 0 ? " phrase2=" : "", p2 >= 0 ? k_phrases[p2].id : "",
+             engine_name(k_phrases[s_phrase].engine),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -958,7 +1073,7 @@ static void refuse_low_heap(size_t internal, const char *what)
 static void detector_task(void *arg)
 {
     (void)arg;
-    engine_t e = {0};
+    engine_t e = { .mww_secondary_phrase = -1 };
     audio_observer_frame_t frame;
     int64_t last_us = 0, refractory_until = 0, last_summary = esp_timer_get_time();
     int64_t armed_since = 0, last_heap_check = 0;
@@ -982,6 +1097,9 @@ static void detector_task(void *arg)
                 armed_since = 0;
             }
             s_phrase = pending;
+            if (!s_phrase2_explicit && s_phrase2_pending == -2) {
+                s_phrase2 = default_secondary_for(pending);
+            }
             s_threshold = load_threshold(pending);
             s_ease = load_ease(pending);
             s_ease_dirty = false;
@@ -992,6 +1110,25 @@ static void detector_task(void *arg)
             ESP_LOGI(TAG, "wake: phrase \"%s\" (%s %s)%s", k_phrases[pending].phrase,
                      engine_name(k_phrases[pending].engine), k_phrases[pending].model,
                      s_enabled ? ", engine restarts" : "");
+        }
+        int pending2 = s_phrase2_pending;
+        if (pending2 != -2) {
+            s_phrase2_pending = -2;
+            if (pending2 == s_phrase) pending2 = -1;
+            const bool changed = (pending2 != s_phrase2);
+            s_phrase2 = pending2;
+            s_phrase2_explicit = true;
+            nvs_put_u8(NVS_KEY_PHRASE2, pending2 >= 0 ? (uint8_t)pending2 : PHRASE2_NONE_NVS);
+            const bool mww_primary = k_phrases[s_phrase].engine == WAKE_ENGINE_MWW;
+            if (changed && mww_primary && engine_built(&e)) {
+                engine_destroy(&e);
+                if (armed_since) nvs_put_u8(NVS_KEY_ARM, 0);
+                armed_since = 0;
+            }
+            if (changed && mww_primary) s_retry_at_us = 0;
+            ESP_LOGI(TAG, "wake: secondary phrase %s%s",
+                     pending2 >= 0 ? k_phrases[pending2].phrase : "off",
+                     (changed && s_enabled && mww_primary) ? ", engine restarts" : "");
         }
         if (s_store_thr) {
             s_store_thr = false;
@@ -1044,6 +1181,7 @@ static void detector_task(void *arg)
             first_detect = true;
             paused = true;
             s_applied_cutoff = 0.0f;
+            s_applied_cutoff2 = 0.0f;
             s_preroll_n = 0;
             if (!s_preroll) {
                 s_preroll = heap_caps_malloc(PREROLL_BYTES, MALLOC_CAP_SPIRAM);
@@ -1146,11 +1284,14 @@ static void detector_task(void *arg)
             }
         }
         bool hit = false;
+        int hit_slot = -1;
+        float hit_mean = 0.0f;
         if (e.mww) {
             /* 320 samples = two 10 ms feature slices; one model invocation
-             * per three slices (30 ms). */
+             * per three slices (30 ms) per active model on the shared frontend. */
             int64_t t0 = esp_timer_get_time();
-            int runs = mww_feed(e.mww, frame.samples, AUDIO_CAPTURE_16K_FRAME_SAMPLES, &hit);
+            int runs = mww_feed_multi(e.mww, frame.samples, AUDIO_CAPTURE_16K_FRAME_SAMPLES,
+                                      &hit_slot, &hit_mean);
             uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
             if (runs < 0) {
                 /* Invoke failed: a model problem, not a heap one. */
@@ -1164,6 +1305,7 @@ static void detector_task(void *arg)
                 memset(frame.samples, 0, sizeof(frame.samples));
                 continue;
             }
+            hit = hit_slot >= 0;
             /* Frontend time counts too: detect avg is per invocation (30 ms
              * of audio), cpu= the share of observed time. */
             s_detect_us_sum += dt;
@@ -1211,18 +1353,22 @@ static void detector_task(void *arg)
         }
         memset(frame.samples, 0, sizeof(frame.samples));
         track_near_miss(&e, hit, candidate_mode(), esp_timer_get_time());
+        if (e.mww && e.mww_secondary_phrase >= 0) (void)mww_take_peak_mean_slot(e.mww, 1);
         if (!hit) continue;
 
-        const float local_bar = fmaxf(base_cutoff(), standalone_cutoff());
+        const bool is_secondary = (hit_slot == 1 && e.mww_secondary_phrase >= 0);
+        const int hit_idx = is_secondary ? e.mww_secondary_phrase : s_phrase;
+        const float local_bar = fmaxf(base_cutoff_for(hit_idx), standalone_cutoff_for(hit_idx));
         const bool barge = !s_test && barge_window();
-        float mean = e.mww ? mww_hit_mean(e.mww) : 0.0f;
+        float mean = e.mww ? hit_mean : 0.0f;
         /* During playback on an AEC board, require the standalone cutoff for
          * wake-word barge-in so low-confidence echo residue cannot stop the
          * reply and chime unverified (real speech barge-in and spoken "Stop"
          * handle speaking over a reply instead). */
         if (barge && e.mww && local_bar > 0.0f && mean < local_bar) {
-            ESP_LOGI(TAG, "wake: ignoring low-score hit %.3f (< %.3f) during playback",
-                     (double)mean, (double)local_bar);
+            ESP_LOGI(TAG, "wake: ignoring low-score hit %.3f (< %.3f) for \"%s\"%s during playback",
+                     (double)mean, (double)local_bar, k_phrases[hit_idx].phrase,
+                     is_secondary ? " [secondary]" : "");
             engine_reset(&e);
             s_preroll_n = 0;
             paused = true;
@@ -1239,28 +1385,31 @@ static void detector_task(void *arg)
          * always nominate the candidate with its pre-roll so stage-2 verifies
          * the phrase (including unqualified models like hey_kubi and high-score
          * false accepts) and Assist wake routing stays intact. While idle,
-         * every nominated candidate stays silent until wake_verified arrives. */
-        const bool candidate = candidate_mode();
+         * every nominated candidate stays silent until wake_verified arrives.
+         * Slot 1 (secondary) defaults to full-duplex conversation mode unless
+         * overridden by an explicit wake.shortcuts binding in net_ws.c. */
+        const bool candidate = candidate_mode_for(hit_idx);
         net_ws_wake_t wake = {
-            .phrase = k_phrases[s_phrase].id,
+            .phrase = candidate ? k_phrases[hit_idx].id : NULL,
             .score = candidate ? mean : 0.0f,
             .preroll = candidate && s_preroll ? s_preroll : NULL,
             .preroll_frames = candidate && s_preroll ? s_preroll_n : 0,
             .silent = candidate && !barge,
+            .conversation = is_secondary,
             .has_acoustic = true,
             .peak_dbfs = (int8_t)level,
             .snr_db = (int8_t)snr,
         };
         bool started = false;
         bool after_near = false;
-        if (e.mww) {
+        if (e.mww && !is_secondary) {
             const int64_t t = esp_timer_get_time();
             after_near = s_near_at_us && t - s_near_at_us <= NEAR_REPEAT_US;
             if (!candidate && after_near) learn(EASE_LEARN_STEP);
             s_near_at_us = 0;
         }
         if (!s_test && audio_observer_epoch_current(frame.mute_epoch)) {
-            const net_ws_wake_t *cand = candidate ? &wake : NULL;
+            const net_ws_wake_t *cand = (candidate || is_secondary) ? &wake : NULL;
             if (barge && candidate)
                 ESP_LOGI(TAG, "wake: confident hit %.3f (>= %.3f) barges in during the reply",
                          (double)mean, (double)local_bar);
@@ -1269,10 +1418,12 @@ static void detector_task(void *arg)
             if (started) {
                 ++s_hits_started;
                 if (candidate) {
-                    s_verdict_score = mean;
-                    s_verdict_cutoff = standalone_cutoff();
-                    s_verdict_after_near = after_near;
-                    s_verdict_open = true;
+                    if (!is_secondary) {
+                        s_verdict_score = mean;
+                        s_verdict_cutoff = standalone_cutoff_for(hit_idx);
+                        s_verdict_after_near = after_near;
+                        s_verdict_open = true;
+                    }
                     ++s_cand_count;
                     ++s_candidates;
                 }
@@ -1282,8 +1433,8 @@ static void detector_task(void *arg)
         }
         char score[24] = "";
         if (e.mww) snprintf(score, sizeof(score), " score=%.3f", mean);
-        ESP_LOGI(TAG, "wake: hit #%u \"%s\" peak=%d dBFS (last 1.5 s)%s%s%s", (unsigned)s_hits,
-                 k_phrases[s_phrase].phrase, level,
+        ESP_LOGI(TAG, "wake: hit #%u \"%s\"%s peak=%d dBFS (last 1.5 s)%s%s%s", (unsigned)s_hits,
+                 k_phrases[hit_idx].phrase, is_secondary ? " [secondary]" : "", level,
                  candidate ? " [candidate, the server verifies]" : "",
                  s_test ? " [test: counted only]" : started ? (barge ? " -> barge-in, listening" : " -> listening")
                                                          : " -> refused (busy)",
@@ -1328,9 +1479,13 @@ esp_err_t wakeword_init(void)
     nvs_handle_t h;
     uint8_t on = 0, arm = 0;
     uint8_t phrase = 0;
+    bool has_phrase = false;
+    uint8_t phrase2 = PHRASE2_NONE_NVS;
+    bool has_phrase2 = false;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
         (void)nvs_get_u8(h, NVS_KEY_ON, &on);
-        (void)nvs_get_u8(h, NVS_KEY_PHRASE, &phrase);
+        has_phrase = (nvs_get_u8(h, NVS_KEY_PHRASE, &phrase) == ESP_OK);
+        has_phrase2 = (nvs_get_u8(h, NVS_KEY_PHRASE2, &phrase2) == ESP_OK);
         (void)nvs_get_u8(h, NVS_KEY_ARM, &arm);
         uint32_t opt = 0;
         if (nvs_get_u32(h, NVS_KEY_OPT, &opt) == ESP_OK) s_opt = opt & OPT_ALL;
@@ -1342,7 +1497,14 @@ esp_err_t wakeword_init(void)
         if (nvs_get_u8(h, NVS_KEY_ADAPT, &adapt) == ESP_OK) s_adaptive = adapt != 0;
         nvs_close(h);
     }
-    s_phrase = phrase < PHRASE_COUNT ? phrase : 0;
+    s_phrase = (has_phrase && phrase < PHRASE_COUNT) ? (int)phrase : default_primary_phrase();
+    s_phrase2_explicit = has_phrase2;
+    if (has_phrase2) {
+        s_phrase2 = (phrase2 < PHRASE_COUNT && phrase2 != s_phrase &&
+                     k_phrases[phrase2].engine == WAKE_ENGINE_MWW) ? (int)phrase2 : -1;
+    } else {
+        s_phrase2 = default_secondary_for(s_phrase);
+    }
     s_threshold = load_threshold(s_phrase);
     s_ease = load_ease(s_phrase);
     memset(s_level_db, 99, sizeof(s_level_db));
@@ -1372,8 +1534,10 @@ esp_err_t wakeword_init(void)
         s_error = ESP_ERR_NO_MEM;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "wake word \"%s\" %s (KBX wake on|off|phrase <id>|test on|off|thr <0.5-0.999>|?)",
-             k_phrases[s_phrase].phrase, s_enabled ? "on, starts >= 20 s after boot" : "off");
+    ESP_LOGI(TAG, "wake word \"%s\"%s%s %s (KBX wake on|off|phrase <id>|phrase2 <id|off>|test on|off|thr <0.5-0.999>|?)",
+             k_phrases[s_phrase].phrase, s_phrase2 >= 0 ? " + " : "",
+             s_phrase2 >= 0 ? k_phrases[s_phrase2].phrase : "",
+             s_enabled ? "on, starts >= 20 s after boot" : "off");
     return ESP_OK;
 }
 
@@ -1515,6 +1679,7 @@ esp_err_t wakeword_set_phrase(int index)
     if (!s_task) {
         /* Engine not built yet: switch directly, it starts with this model. */
         s_phrase = index;
+        if (!s_phrase2_explicit) s_phrase2 = default_secondary_for(index);
         s_threshold = load_threshold(index);
         s_ease = load_ease(index);
         s_ease_dirty = false;
@@ -1538,11 +1703,52 @@ esp_err_t wakeword_set_phrase_id(const char *id)
     return ESP_ERR_INVALID_ARG;
 }
 
+int wakeword_get_secondary_phrase(void)
+{
+    int pending = s_phrase2_pending;
+    if (pending != -2) return pending;
+    if (!s_phrase2_explicit) return default_secondary_for(wakeword_get_phrase());
+    return s_phrase2;
+}
+
+esp_err_t wakeword_set_secondary_phrase(int index)
+{
+    if (index < -1 || index >= PHRASE_COUNT) return ESP_ERR_INVALID_ARG;
+    if (index >= 0 && k_phrases[index].engine != WAKE_ENGINE_MWW) return ESP_ERR_INVALID_ARG;
+    if (index == wakeword_get_phrase()) index = -1;
+    if (s_phrase2_explicit && index == wakeword_get_secondary_phrase()) return ESP_OK;
+    if (!s_task) {
+        s_phrase2 = index;
+        s_phrase2_explicit = true;
+        nvs_put_u8(NVS_KEY_PHRASE2, index >= 0 ? (uint8_t)index : PHRASE2_NONE_NVS);
+        ESP_LOGI(TAG, "wake: secondary phrase %s",
+                 index >= 0 ? k_phrases[index].phrase : "off");
+        return ESP_OK;
+    }
+    s_phrase2_pending = index;
+    xTaskNotifyGive(s_task);
+    return ESP_OK;
+}
+
+esp_err_t wakeword_set_secondary_phrase_id(const char *id)
+{
+    if (!id || !id[0] || !strcasecmp(id, "off") || !strcasecmp(id, "none")) {
+        return wakeword_set_secondary_phrase(-1);
+    }
+    for (int i = 0; i < PHRASE_COUNT; i++) {
+        if (!strcasecmp(id, k_phrases[i].id)) return wakeword_set_secondary_phrase(i);
+    }
+    return ESP_ERR_INVALID_ARG;
+}
+
 void wakeword_log_phrases(void)
 {
+    const int p1 = wakeword_get_phrase();
+    const int p2 = wakeword_get_secondary_phrase();
     for (int i = 0; i < PHRASE_COUNT; i++) {
+        const char *mark = i == p1 ? " [selected]" : i == p2 ? " [secondary]" : "";
         ESP_LOGI(TAG, "wake phrase %s%s: \"%s\" (%s %s, default thr %.3f)", k_phrases[i].id,
-                 i == wakeword_get_phrase() ? " [selected]" : "", k_phrases[i].phrase,
+                 mark, k_phrases[i].phrase,
                  engine_name(k_phrases[i].engine), k_phrases[i].model, k_phrases[i].default_thr);
     }
 }

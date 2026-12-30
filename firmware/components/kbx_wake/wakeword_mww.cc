@@ -40,11 +40,7 @@ static const char *TAG = "kbx_wake";
 #define CAPS_PSRAM         (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #endif
 
-struct mww {
-    struct FrontendConfig fe_cfg;
-    struct FrontendState fe;
-    bool fe_ready;
-    tflite::MicroMutableOpResolver<20> ops;
+typedef struct {
     uint8_t *arena;
     size_t arena_size;
     uint8_t *var_arena;
@@ -61,7 +57,17 @@ struct mww {
     int ignore;
     uint8_t last_p;
     uint8_t hit_mean;
-    uint8_t peak_mean;   /* highest window mean since mww_take_peak_mean */
+    uint8_t peak_mean;   /* highest window mean since mww_take_peak_mean_slot */
+} mww_slot_t;
+
+struct mww {
+    struct FrontendConfig fe_cfg;
+    struct FrontendState fe;
+    bool fe_ready;
+    tflite::MicroMutableOpResolver<20> ops;
+    mww_slot_t slots[MWW_MAX_MODELS];
+    int count;           /* active models (1..MWW_MAX_MODELS) */
+    int last_hit_slot;   /* slot that produced the last hit */
 };
 
 static bool register_ops(tflite::MicroMutableOpResolver<20> &r)
@@ -100,60 +106,78 @@ static bool frontend_setup(mww_t *m)
     return m->fe_ready;
 }
 
-static void interp_drop(mww_t *m)
+static uint8_t cutoff_to_u8(float cutoff)
 {
-    if (m->interp) {
-        m->interp->~MicroInterpreter();
-        m->interp = nullptr;
+    if (cutoff < 0.0f) cutoff = 0.0f;
+    if (cutoff > 1.0f) cutoff = 1.0f;
+    return (uint8_t)(cutoff * 255.0f);   /* ESPHome: int(cutoff * 255) */
+}
+
+static void slot_interp_drop(mww_slot_t *s)
+{
+    if (s->interp) {
+        s->interp->~MicroInterpreter();
+        s->interp = nullptr;
     }
+}
+
+static void slot_destroy(mww_slot_t *s)
+{
+    slot_interp_drop(s);
+    heap_caps_free(s->arena);
+    s->arena = nullptr;
+    s->arena_size = 0;
+    heap_caps_free(s->var_arena);
+    s->var_arena = nullptr;
+    s->ma = nullptr;
+    s->mrv = nullptr;
+}
+
+static void slot_reset(mww_slot_t *s)
+{
+    if (s->mrv) s->mrv->ResetAll();
+    TfLiteTensor *in = s->interp ? s->interp->input(0) : nullptr;
+    if (in) memset(in->data.int8, 0, in->bytes);
+    s->stride_step = 0;
+    memset(s->probs, 0, sizeof(s->probs));
+    s->win_i = 0;
+    s->ignore = -MIN_SLICES;
 }
 
 /* The resource-variable allocator lives in its own small arena; a failed
  * AllocateTensors may have used it, so every attempt starts it afresh. */
-static bool vars_fresh(mww_t *m)
+static bool vars_fresh(mww_slot_t *s)
 {
-    m->ma = tflite::MicroAllocator::Create(m->var_arena, VAR_ARENA_SIZE);
-    m->mrv = m->ma ? tflite::MicroResourceVariables::Create(m->ma, MAX_RESOURCE_VARS) : nullptr;
-    return m->mrv != nullptr;
+    s->ma = tflite::MicroAllocator::Create(s->var_arena, VAR_ARENA_SIZE);
+    s->mrv = s->ma ? tflite::MicroResourceVariables::Create(s->ma, MAX_RESOURCE_VARS) : nullptr;
+    return s->mrv != nullptr;
 }
 
 /* Manifest arena first, then 1.5x and 2x: esp-nn versions need different
  * scratch sizes (ESPHome probes the same way). */
-static esp_err_t interp_build(mww_t *m, const tflite::Model *model, size_t manifest)
+static esp_err_t interp_build(mww_t *m, mww_slot_t *s, const tflite::Model *model, size_t manifest)
 {
     const size_t tries[] = { (manifest + 15) & ~(size_t)15, (manifest * 3 / 2 + 15) & ~(size_t)15,
                              (manifest * 2 + 15) & ~(size_t)15 };
     bool any_alloc = false;
     for (size_t i = 0; i < sizeof(tries) / sizeof(tries[0]); i++) {
-        heap_caps_free(m->arena);
-        m->arena = (uint8_t *)heap_caps_aligned_alloc(16, tries[i], CAPS_PSRAM);
-        m->arena_size = m->arena ? tries[i] : 0;
-        if (!m->arena) continue;
+        heap_caps_free(s->arena);
+        s->arena = (uint8_t *)heap_caps_aligned_alloc(16, tries[i], CAPS_PSRAM);
+        s->arena_size = s->arena ? tries[i] : 0;
+        if (!s->arena) continue;
         any_alloc = true;
-        if (!vars_fresh(m)) return ESP_ERR_NO_MEM;
-        m->interp = new (m->interp_mem)
-            tflite::MicroInterpreter(model, m->ops, m->arena, m->arena_size, m->mrv);
-        if (m->interp->AllocateTensors() == kTfLiteOk) return ESP_OK;
-        ESP_LOGW(TAG, "mww: tensor arena %u B too small, trying larger", (unsigned)m->arena_size);
-        interp_drop(m);
+        if (!vars_fresh(s)) return ESP_ERR_NO_MEM;
+        s->interp = new (s->interp_mem)
+            tflite::MicroInterpreter(model, m->ops, s->arena, s->arena_size, s->mrv);
+        if (s->interp->AllocateTensors() == kTfLiteOk) return ESP_OK;
+        ESP_LOGW(TAG, "mww: tensor arena %u B too small, trying larger", (unsigned)s->arena_size);
+        slot_interp_drop(s);
     }
     return any_alloc ? ESP_ERR_INVALID_SIZE : ESP_ERR_NO_MEM;
 }
 
-void mww_destroy(mww_t *m)
+static esp_err_t slot_init(mww_t *m, mww_slot_t *s, const mww_model_t *desc, float cutoff)
 {
-    if (!m) return;
-    interp_drop(m);
-    if (m->fe_ready) FrontendFreeStateContents(&m->fe);
-    heap_caps_free(m->arena);
-    heap_caps_free(m->var_arena);
-    m->~mww();
-    heap_caps_free(m);
-}
-
-esp_err_t mww_create(const mww_model_t *desc, float cutoff, mww_t **out)
-{
-    *out = nullptr;
     if (!desc || !desc->model || desc->window < 1 || desc->window > MAX_WINDOW) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -163,30 +187,22 @@ esp_err_t mww_create(const mww_model_t *desc, float cutoff, mww_t **out)
                  TFLITE_SCHEMA_VERSION);
         return ESP_ERR_NOT_SUPPORTED;
     }
-    void *mem = heap_caps_aligned_calloc(16, 1, sizeof(mww), CAPS_PSRAM);
-    if (!mem) return ESP_ERR_NO_MEM;
-    mww_t *m = new (mem) mww();
-    m->window = desc->window;
-    esp_err_t err = ESP_OK;
-    if (!register_ops(m->ops)) {
-        ESP_LOGE(TAG, "mww: op resolver");
+    memset(s, 0, sizeof(*s));
+    s->window = desc->window;
+    s->var_arena = (uint8_t *)heap_caps_aligned_alloc(16, VAR_ARENA_SIZE, CAPS_PSRAM);
+    if (!s->var_arena) {
+        slot_destroy(s);
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = interp_build(m, s, model, desc->arena_size);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        ESP_LOGE(TAG, "mww: AllocateTensors failed up to %u B", (unsigned)s->arena_size);
         err = ESP_ERR_NOT_SUPPORTED;
-    } else if (!frontend_setup(m)) {
-        ESP_LOGE(TAG, "mww: frontend state");
-        err = ESP_ERR_NO_MEM;
-    } else if (!(m->var_arena = (uint8_t *)heap_caps_aligned_alloc(16, VAR_ARENA_SIZE, CAPS_PSRAM))) {
-        err = ESP_ERR_NO_MEM;
-    } else {
-        err = interp_build(m, model, desc->arena_size);
-        if (err == ESP_ERR_INVALID_SIZE) {
-            ESP_LOGE(TAG, "mww: AllocateTensors failed up to %u B", (unsigned)m->arena_size);
-            err = ESP_ERR_NOT_SUPPORTED;
-        }
     }
     if (err == ESP_OK) {
         /* micro_wake_word's checks: int8 [1, stride, 40] in, uint8 [1, 1] out. */
-        TfLiteTensor *in = m->interp->input(0);
-        TfLiteTensor *o = m->interp->output(0);
+        TfLiteTensor *in = s->interp->input(0);
+        TfLiteTensor *o = s->interp->output(0);
         if (!in || in->dims->size != 3 || in->dims->data[0] != 1 ||
             in->dims->data[2] != FEATURE_SIZE || in->type != kTfLiteInt8 || !o ||
             o->dims->size != 2 || o->dims->data[0] != 1 || o->dims->data[1] != 1 ||
@@ -194,38 +210,92 @@ esp_err_t mww_create(const mww_model_t *desc, float cutoff, mww_t **out)
             ESP_LOGE(TAG, "mww: unexpected model tensors");
             err = ESP_ERR_NOT_SUPPORTED;
         } else {
-            m->stride = in->dims->data[1];
+            s->stride = in->dims->data[1];
         }
+    }
+    if (err != ESP_OK) {
+        slot_destroy(s);
+        return err;
+    }
+    s->cutoff_u8 = cutoff_to_u8(cutoff);
+    slot_reset(s);
+    return ESP_OK;
+}
+
+void mww_destroy(mww_t *m)
+{
+    if (!m) return;
+    for (int k = 0; k < MWW_MAX_MODELS; k++) slot_destroy(&m->slots[k]);
+    if (m->fe_ready) FrontendFreeStateContents(&m->fe);
+    m->~mww();
+    heap_caps_free(m);
+}
+
+esp_err_t mww_create(const mww_model_t *desc, float cutoff, mww_t **out)
+{
+    if (!out) return ESP_ERR_INVALID_ARG;
+    *out = nullptr;
+    if (!desc || !desc->model || desc->window < 1 || desc->window > MAX_WINDOW) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    void *mem = heap_caps_aligned_calloc(16, 1, sizeof(mww), CAPS_PSRAM);
+    if (!mem) return ESP_ERR_NO_MEM;
+    mww_t *m = new (mem) mww();
+    esp_err_t err = ESP_OK;
+    if (!register_ops(m->ops)) {
+        ESP_LOGE(TAG, "mww: op resolver");
+        err = ESP_ERR_NOT_SUPPORTED;
+    } else if (!frontend_setup(m)) {
+        ESP_LOGE(TAG, "mww: frontend state");
+        err = ESP_ERR_NO_MEM;
+    } else {
+        err = slot_init(m, &m->slots[0], desc, cutoff);
     }
     if (err != ESP_OK) {
         mww_destroy(m);
         return err;
     }
-    mww_set_cutoff(m, cutoff);
+    m->count = 1;
+    m->last_hit_slot = 0;
     mww_reset(m);
     *out = m;
     return ESP_OK;
+}
+
+esp_err_t mww_add_model(mww_t *m, const mww_model_t *desc, float cutoff, int *slot_out)
+{
+    if (slot_out) *slot_out = -1;
+    if (!m || !desc) return ESP_ERR_INVALID_ARG;
+    if (m->count >= MWW_MAX_MODELS) return ESP_ERR_NO_MEM;
+    const int idx = m->count;
+    esp_err_t err = slot_init(m, &m->slots[idx], desc, cutoff);
+    if (err != ESP_OK) return err;
+    m->count = idx + 1;
+    if (slot_out) *slot_out = idx;
+    return ESP_OK;
+}
+
+int mww_model_count(const mww_t *m)
+{
+    return m ? m->count : 0;
 }
 
 void mww_reset(mww_t *m)
 {
     if (!m) return;
     FrontendReset(&m->fe);
-    if (m->mrv) m->mrv->ResetAll();
-    TfLiteTensor *in = m->interp ? m->interp->input(0) : nullptr;
-    if (in) memset(in->data.int8, 0, in->bytes);
-    m->stride_step = 0;
-    memset(m->probs, 0, sizeof(m->probs));
-    m->win_i = 0;
-    m->ignore = -MIN_SLICES;
+    for (int k = 0; k < m->count; k++) slot_reset(&m->slots[k]);
+}
+
+void mww_set_cutoff_slot(mww_t *m, int slot, float cutoff)
+{
+    if (!m || slot < 0 || slot >= m->count) return;
+    m->slots[slot].cutoff_u8 = cutoff_to_u8(cutoff);
 }
 
 void mww_set_cutoff(mww_t *m, float cutoff)
 {
-    if (!m) return;
-    if (cutoff < 0.0f) cutoff = 0.0f;
-    if (cutoff > 1.0f) cutoff = 1.0f;
-    m->cutoff_u8 = (uint8_t)(cutoff * 255.0f);   /* ESPHome: int(cutoff * 255) */
+    mww_set_cutoff_slot(m, 0, cutoff);
 }
 
 /* int8 input = feature * 256 / (25.6 * 26.0) - 128 (micro_wake_word.cpp). */
@@ -237,10 +307,14 @@ static void scale_features(const struct FrontendOutput *fo, int8_t *dst)
     }
 }
 
-int mww_feed(mww_t *m, const int16_t *pcm, int samples, bool *hit)
+int mww_feed_multi(mww_t *m, const int16_t *pcm, int samples, int *hit_slot, float *hit_mean_out)
 {
-    *hit = false;
+    if (hit_slot) *hit_slot = -1;
+    if (hit_mean_out) *hit_mean_out = 0.0f;
+    if (!m || m->count <= 0) return -1;
+    if (!pcm || samples <= 0) return 0;
     int invokes = 0;
+    bool has_hit = false;
     while (samples > 0) {
         size_t used = 0;
         struct FrontendOutput fo = FrontendProcessSamples(&m->fe, pcm, (size_t)samples, &used);
@@ -249,58 +323,101 @@ int mww_feed(mww_t *m, const int16_t *pcm, int samples, bool *hit)
         samples -= (int)used;
         if (fo.size == 0) continue;
 
-        TfLiteTensor *in = m->interp->input(0);
-        scale_features(&fo, in->data.int8 + FEATURE_SIZE * m->stride_step);
-        bool fresh = false;
-        if (++m->stride_step >= m->stride) {
-            m->stride_step = 0;
-            if (m->interp->Invoke() != kTfLiteOk) return -1;
-            ++invokes;
-            m->last_p = m->interp->output(0)->data.uint8[0];
-            m->win_i = (m->win_i + 1) % m->window;
-            m->probs[m->win_i] = m->last_p;
-            fresh = true;
+        int8_t scaled[FEATURE_SIZE];
+        memset(scaled, 0, sizeof(scaled));
+        scale_features(&fo, scaled);
+
+        int best_slot = -1;
+        uint8_t best_mean = 0;
+        for (int k = 0; k < m->count; k++) {
+            mww_slot_t *s = &m->slots[k];
+            TfLiteTensor *in = s->interp->input(0);
+            memcpy(in->data.int8 + FEATURE_SIZE * s->stride_step, scaled, FEATURE_SIZE);
+            bool fresh = false;
+            if (++s->stride_step >= s->stride) {
+                s->stride_step = 0;
+                if (s->interp->Invoke() != kTfLiteOk) return -1;
+                ++invokes;
+                s->last_p = s->interp->output(0)->data.uint8[0];
+                s->win_i = (s->win_i + 1) % s->window;
+                s->probs[s->win_i] = s->last_p;
+                fresh = true;
+            }
+            if (s->probs[s->win_i] < s->cutoff_u8 && s->ignore < 0) ++s->ignore;
+            if (!fresh || s->ignore < 0 || has_hit) continue;
+            uint32_t sum = 0;
+            for (int i = 0; i < s->window; i++) sum += s->probs[i];
+            const uint8_t mean = (uint8_t)(sum / (uint32_t)s->window);
+            if (mean > s->peak_mean) s->peak_mean = mean;
+            if (sum > (uint32_t)s->cutoff_u8 * (uint32_t)s->window) {
+                if (best_slot < 0 || mean > best_mean) {
+                    best_slot = k;
+                    best_mean = mean;
+                }
+            }
         }
-        if (m->probs[m->win_i] < m->cutoff_u8 && m->ignore < 0) ++m->ignore;
-        if (!fresh || m->ignore < 0 || *hit) continue;
-        uint32_t sum = 0;
-        for (int i = 0; i < m->window; i++) sum += m->probs[i];
-        const uint8_t mean = (uint8_t)(sum / (uint32_t)m->window);
-        if (mean > m->peak_mean) m->peak_mean = mean;
-        if (sum > (uint32_t)m->cutoff_u8 * (uint32_t)m->window) {
-            *hit = true;
-            m->hit_mean = (uint8_t)(sum / (uint32_t)m->window);
-            memset(m->probs, 0, sizeof(m->probs));
-            m->ignore = -MIN_SLICES;
+        if (best_slot >= 0) {
+            has_hit = true;
+            m->last_hit_slot = best_slot;
+            m->slots[best_slot].hit_mean = best_mean;
+            if (hit_slot) *hit_slot = best_slot;
+            if (hit_mean_out) *hit_mean_out = best_mean / 255.0f;
+            for (int k = 0; k < m->count; k++) {
+                memset(m->slots[k].probs, 0, sizeof(m->slots[k].probs));
+                m->slots[k].ignore = -MIN_SLICES;
+            }
         }
     }
     return invokes;
 }
 
+int mww_feed(mww_t *m, const int16_t *pcm, int samples, bool *hit)
+{
+    int slot = -1;
+    int invokes = mww_feed_multi(m, pcm, samples, &slot, nullptr);
+    if (hit) *hit = slot >= 0;
+    return invokes;
+}
+
 float mww_last_probability(const mww_t *m)
 {
-    return m ? m->last_p / 255.0f : 0.0f;
+    return (m && m->count > 0) ? m->slots[0].last_p / 255.0f : 0.0f;
 }
 
 float mww_hit_mean(const mww_t *m)
 {
-    return m ? m->hit_mean / 255.0f : 0.0f;
+    if (!m || m->count <= 0) return 0.0f;
+    int slot = (m->last_hit_slot >= 0 && m->last_hit_slot < m->count) ? m->last_hit_slot : 0;
+    return m->slots[slot].hit_mean / 255.0f;
+}
+
+float mww_take_peak_mean_slot(mww_t *m, int slot)
+{
+    if (!m || slot < 0 || slot >= m->count) return 0.0f;
+    const uint8_t peak = m->slots[slot].peak_mean;
+    m->slots[slot].peak_mean = 0;
+    return peak / 255.0f;
 }
 
 float mww_take_peak_mean(mww_t *m)
 {
-    if (!m) return 0.0f;
-    const uint8_t peak = m->peak_mean;
-    m->peak_mean = 0;
-    return peak / 255.0f;
+    return mww_take_peak_mean_slot(m, 0);
 }
 
 size_t mww_arena_size(const mww_t *m)
 {
-    return m ? m->arena_size : 0;
+    if (!m) return 0;
+    size_t total = 0;
+    for (int k = 0; k < m->count; k++) total += m->slots[k].arena_size;
+    return total;
 }
 
 size_t mww_arena_used(const mww_t *m)
 {
-    return m && m->interp ? m->interp->arena_used_bytes() : 0;
+    if (!m) return 0;
+    size_t total = 0;
+    for (int k = 0; k < m->count; k++) {
+        if (m->slots[k].interp) total += m->slots[k].interp->arena_used_bytes();
+    }
+    return total;
 }

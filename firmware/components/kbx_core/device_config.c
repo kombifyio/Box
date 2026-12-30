@@ -143,6 +143,27 @@ static bool phrase_offered(const char *id)
     return false;
 }
 
+/* Keep the first non-primary microWakeWord shortcut bound to the detector's
+ * secondary slot so primary + shortcut listen concurrently on one frontend. */
+static void sync_secondary_phrase_from_shortcuts(void)
+{
+    const char *primary = wakeword_phrase_id(wakeword_get_phrase());
+    char candidates[DEVICE_CONFIG_SHORTCUT_MAX][16];
+    uint8_t n = 0;
+    taskENTER_CRITICAL(&s_lock);
+    for (uint8_t i = 0; i < s_shortcut_count && n < DEVICE_CONFIG_SHORTCUT_MAX; i++) {
+        if (!primary || strcmp(s_shortcuts[i].phrase, primary) != 0) {
+            strlcpy(candidates[n], s_shortcuts[i].phrase, sizeof(candidates[n]));
+            n++;
+        }
+    }
+    taskEXIT_CRITICAL(&s_lock);
+    for (uint8_t i = 0; i < n; i++) {
+        if (wakeword_set_secondary_phrase_id(candidates[i]) == ESP_OK) return;
+    }
+    (void)wakeword_set_secondary_phrase_id(NULL);
+}
+
 /* Validated desired values; has_* false leaves the device value as is. */
 typedef struct {
     uint32_t revision;
@@ -577,6 +598,7 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
          * or above the applied revision, member by member). A reset since this
          * apply began (another account) discards the whole document. */
         bool dropped = false;
+        bool had_shortcuts = false;
         taskENTER_CRITICAL(&s_lock);
         if (s_gen != gen) {
             outcome = DEVICE_CONFIG_STALE;
@@ -596,6 +618,7 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
         if (dp->has_fw_request) s_fw.update_request = dp->fw_request;
         if (dp->has_fw_target || dp->has_fw_auto || dp->has_fw_request) s_fw.valid = true;
         s_fw.revision = dp->revision;
+        had_shortcuts = s_shortcut_count > 0;
         if (dp->has_shortcuts) {
             /* The shortcut member is whole: what it omits is the default. */
             s_shortcut_count = dp->shortcut_count;
@@ -620,6 +643,9 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
             s_feed.quiet_to_min = 0;
         }
         taskEXIT_CRITICAL(&s_lock);
+        if (dp->has_shortcuts || had_shortcuts) {
+            sync_secondary_phrase_from_shortcuts();
+        }
         persist_async();
         if (dropped) ESP_LOGI(TAG, "config: account revision is newer, local change replaced");
     }
@@ -764,14 +790,17 @@ bool device_config_feed_quiet_now(const device_config_feed_t *feed, int minute_o
 
 void device_config_reset(void)
 {
+    bool had_shortcuts = false;
     taskENTER_CRITICAL(&s_lock);
     s_applied_rev = 0;
     s_pending = false;
     s_gen++;
     memset(&s_fw, 0, sizeof(s_fw));   /* another account's firmware policy is not ours */
     memset(&s_feed, 0, sizeof(s_feed));
+    had_shortcuts = s_shortcut_count > 0;
     s_shortcut_count = 0;             /* another account's shortcuts are not ours */
     taskEXIT_CRITICAL(&s_lock);
+    if (had_shortcuts) (void)wakeword_set_secondary_phrase_id(NULL);
     persist_async();
     ESP_LOGI(TAG, "config: sync state reset (account changed)");
 }

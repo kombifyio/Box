@@ -1,7 +1,8 @@
 /*
  * kombify box - local wake word: ESP-SR WakeNet9 phrases ("Hi ESP" default)
  * and microWakeWord phrases ("Kombify", "Hey Kombify", "Hey Kubi",
- * "Hey Jarvis"); one engine and one model run at a time.
+ * "Hey Jarvis"); one engine runs at a time, with up to two concurrent
+ * microWakeWord models sharing one audio frontend.
  *
  * The detector is a passive reader of the existing microphone broker
  * (audio_observer_*). Audio never leaves the device until the phrase fires;
@@ -97,6 +98,12 @@ const char *wakeword_phrase_text(int index);
 int wakeword_get_phrase(void);
 esp_err_t wakeword_set_phrase(int index);
 esp_err_t wakeword_set_phrase_id(const char *id);
+/* Secondary microWakeWord phrase (e.g. bound via wake.shortcuts or
+ * KBX wake phrase2 <id|off>), persisted. -1 when off. Runs concurrently on the
+ * shared frontend whenever the primary phrase is also microWakeWord. */
+int wakeword_get_secondary_phrase(void);
+esp_err_t wakeword_set_secondary_phrase(int index);
+esp_err_t wakeword_set_secondary_phrase_id(const char *id);
 void wakeword_log_phrases(void);
 /* assist.voice "auto": true when the phrase answers with a male voice
  * (jarvis, hey_jarvis, mycroft, computer). */

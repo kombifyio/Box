@@ -297,6 +297,20 @@ static bool usb_log_handle_wake_command(const char *line)
         } else {
             device_config_note_local_change();
         }
+    } else if (usb_log_line_command_is(line, "wake phrase2")) {
+        /* KBX wake phrase2 <kombify|hey_kombify|hey_kubi|hey_jarvis|off> | ? */
+        const char *p = strstr(line, "phrase2");
+        char id[16] = "";
+        int n = p ? sscanf(p + 7, "%15s", id) : 0;
+        if (n < 1 || strcmp(id, "?") == 0) {
+            int p2 = wakeword_get_secondary_phrase();
+            ESP_LOGI("kbx_wake", "secondary wake phrase: %s",
+                     p2 >= 0 ? wakeword_phrase_id(p2) : "off");
+            wakeword_log_phrases();
+        } else if (wakeword_set_secondary_phrase_id(id) != ESP_OK) {
+            ESP_LOGW("kbx_wake", "invalid secondary mww phrase \"%s\" (use an mww phrase id or off)", id);
+            wakeword_log_phrases();
+        }
     } else if (usb_log_line_command_is(line, "wake opt")) {
         /* KBX wake opt <istack|noext|noarm|mode90|copy|nofloor|core0> [on|off]
          * | clear | ? : crash-isolation variants (dev11). */
