@@ -28,6 +28,12 @@
 #ifndef FW_UPDATE_BASE_URL
 #define FW_UPDATE_BASE_URL "https://github.com/kombifyio/Box/releases"
 #endif
+#ifndef FW_UPDATE_ASSETS_URL
+#define FW_UPDATE_ASSETS_URL "https://assets.kombify.io/box/releases"
+#endif
+#ifndef FW_UPDATE_RESOLVER_URL
+#define FW_UPDATE_RESOLVER_URL "https://api.kombify.io/v1/speechkit/box/resolve-firmware"
+#endif
 #define FW_UPDATE_MANIFEST_URL FW_UPDATE_BASE_URL "/latest/download/box-firmware" FW_UPDATE_ASSET_SUFFIX ".json"
 #define FW_UPDATE_BOARD_MAX 48
 
@@ -54,6 +60,11 @@ bool fw_update_manifest_version_url_board(const char *board, const char *version
 bool fw_update_manifest_version_url(const char *version, char *url, size_t size);
 bool fw_update_version_valid(const char *version);
 bool fw_update_release_url_allowed(const char *url);
+
+/* Strict parser for the Web-Endpoint hardware resolver response: verifies
+ * schema_version == 1, chip == expected_chip, valid matched_board, match_kind
+ * in {"exact", "pin_variant"}, and an allowed manifest_url. */
+bool fw_update_resolver_parse(const char *json, const char *expected_chip, char *out_board, size_t out_cap);
 
 /* Anti-rollback: the release channel never moves a box backwards. Compares
  * numeric dotted versions ("0.78.18" against "0.78.9") and returns -1, 0 or

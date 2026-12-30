@@ -23,6 +23,7 @@
 
 #include "c6_audio.h"
 #include "c6_edge.h"
+#include "c6_ota.h"
 #include "display_design.h"
 #include "c6_power.h"
 #include "c6_ui.h"
@@ -108,7 +109,17 @@ static void dispatch(char *line)
     else if (!strncmp(cmd, "wifi ", 5)) cmd_wifi(cmd + 5);
     else if (!strcmp(cmd, "hw?")) cmd_hw();
     else if (!strcmp(cmd, "version?")) cmd_version();
-    else if (!strncmp(cmd, "cloud?", 6)) cmd_cloud("?");
+    else if (!strcmp(cmd, "update?")) c6_ota_log_status();
+    else if (!strcmp(cmd, "update check")) {
+        esp_err_t err = c6_ota_check_update(NULL);
+        if (err != ESP_OK) ESP_LOGW(TAG, "update check: %s", esp_err_to_name(err));
+    } else if (!strncmp(cmd, "update check ", 13)) {
+        esp_err_t err = c6_ota_check_update(cmd + 13);
+        if (err != ESP_OK) ESP_LOGW(TAG, "update check: %s", esp_err_to_name(err));
+    } else if (!strcmp(cmd, "update install")) {
+        esp_err_t err = c6_ota_install_update();
+        if (err != ESP_OK) ESP_LOGW(TAG, "update install: %s", esp_err_to_name(err));
+    } else if (!strncmp(cmd, "cloud?", 6)) cmd_cloud("?");
     else if (!strncmp(cmd, "cloud ", 6)) cmd_cloud(cmd + 6);
     else if (!strcmp(cmd, "talk")) c6_voice_tap();
     else if (!strncmp(cmd, "frontdoor ", 10)) {

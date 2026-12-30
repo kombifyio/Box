@@ -15,8 +15,10 @@
 #include "psa/crypto.h"
 
 #include "c6_audio.h"
+#include "c6_ota.h"
 #include "c6_voice.h"
 #include "c6_wake.h"
+#include "fw_update_manifest.h"
 #include "i18n.h"
 #include "net_wifi.h"
 #include "wifi_handover.h"
@@ -29,18 +31,21 @@ static const char *TAG = "c6_edge";
 #define NVS_NS      "c6_edge"
 #define ID_MAX      56
 #define SUB_MAX     192
-#define REQ_CAP     (1536 + WIFI_HANDOVER_MEMBER_CAP)
+#define REQ_CAP     (2048 + WIFI_HANDOVER_MEMBER_CAP)
 #define US(s)       ((int64_t)(s) * 1000000)
-#define BOOT_HOLD_US     US(25)    /* Wi-Fi, clock and token settle first */
-#define POLL_DEFAULT_S   60        /* x-kombify-poll-after: 10 while the account UI is open, else 60 */
-#define POLL_MIN_S       5
-#define POLL_MAX_S       300
-#define CHECKIN_PERIOD_US US(300)
-#define CHECKIN_MIN_US   US(30)
-#define DEBOUNCE_US      US(4)     /* a volume drag is one write-back */
-#define BACKOFF_MIN_S    30
-#define BACKOFF_MAX_S    300
-#define STALE_CONFIRM_US US(180)   /* a lower account revision this long is real */
+#define BOOT_HOLD_US          US(25)    /* Wi-Fi, clock and token settle first */
+#define POLL_DEFAULT_S        60        /* x-kombify-poll-after: 10 while the account UI is open, else 60 */
+#define POLL_MIN_S            5
+#define POLL_MAX_S            300
+#define CHECKIN_PERIOD_US     US(300)
+#define CHECKIN_MIN_US        US(30)
+#define AUTO_UPDATE_PERIOD_US US(6 * 3600)
+#define AUTO_UPDATE_FIRST_US  US(180)
+#define UPDATE_RETRY_US       US(60)
+#define DEBOUNCE_US           US(4)     /* a volume drag is one write-back */
+#define BACKOFF_MIN_S         30
+#define BACKOFF_MAX_S         300
+#define STALE_CONFIRM_US      US(180)   /* a lower account revision this long is real */
 
 /* Wake phrase ids as reported; the document's wake.phrase must be one. */
 static const char *const PHRASE_ID[C6_WAKE_COUNT] = { "kombify", "hey_kombify", "hey_kubi", "hey_jarvis" };
@@ -52,6 +57,19 @@ typedef struct {
     int locale;          /* i18n_locale_t: the requested language */
     int design;          /* kbx_design_t: the stored display design */
 } local_t;
+
+typedef struct {
+    bool valid;
+    bool auto_update;
+    bool has_target;
+    char target_version[32];
+    uint32_t update_request;
+} fw_policy_t;
+
+typedef enum {
+    FW_OP_NONE = 0,
+    FW_OP_CHECKED_PENDING_INSTALL,
+} fw_op_t;
 
 static char s_id[ID_MAX];
 static uint32_t s_applied;           /* account revision the box applied */
@@ -72,6 +90,14 @@ static bool s_check_in;              /* the last answer asks for a check-in now 
 static int s_poll_s = POLL_DEFAULT_S;
 static uint32_t s_stale_rev;         /* account revision below s_applied, first seen at: */
 static int64_t s_stale_first_us;
+static fw_policy_t s_fw;
+static uint32_t s_fw_handled;
+static bool s_report_installing;
+static fw_op_t s_fw_op;
+static bool s_fw_op_manual;
+static uint32_t s_fw_op_request;
+static char s_fw_op_target[32];
+static int64_t s_next_auto_us, s_next_fw_try_us;
 static char s_req[REQ_CAP];
 
 /* ── helpers copied from edge_sync.c (its copies are static to the S3 build) ── */
@@ -238,8 +264,23 @@ static void persist(void)
     nvs_set_u32(h, "rev", s_applied);
     nvs_set_u8(h, "pend", s_pending ? 1 : 0);
     nvs_set_str(h, "id", s_id);
+    nvs_set_blob(h, "fw_pol", &s_fw, sizeof(s_fw));
+    nvs_set_u32(h, "fw_hnd", s_fw_handled);
     nvs_commit(h);
     nvs_close(h);
+}
+
+static esp_err_t commit_fw_handled(uint32_t handled)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u32(h, "fw_hnd", handled);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) s_fw_handled = handled;
+    else ESP_LOGW(TAG, "update counter not saved (%s)", esp_err_to_name(err));
+    return err;
 }
 
 static void load_state(void)
@@ -252,6 +293,14 @@ static void load_state(void)
     nvs_get_u8(h, "pend", &pend);
     if (nvs_get_str(h, "id", s_id, &n) != ESP_OK) s_id[0] = 0;
     s_pending = pend != 0;
+    size_t fw_len = sizeof(s_fw);
+    fw_policy_t stored;
+    if (nvs_get_blob(h, "fw_pol", &stored, &fw_len) == ESP_OK && fw_len == sizeof(stored) &&
+        memchr(stored.target_version, 0, sizeof(stored.target_version)) &&
+        (!stored.has_target || fw_update_version_valid(stored.target_version))) {
+        s_fw = stored;
+    }
+    (void)nvs_get_u32(h, "fw_hnd", &s_fw_handled);
     nvs_close(h);
 }
 
@@ -305,7 +354,8 @@ static size_t reported_body(char *out, size_t cap)
                      "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\","
                      "\"locales\":[%s],\"display\":{\"design\":\"%s\",\"designs\":[\"classic\",\"watch\"]},"
                      "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"assist.max_followups\",\"audio.volume\",\"locale\","
-                     "\"display.design\"]}",
+                     "\"display.design\",\"firmware.update\",\"firmware.channel\",\"firmware.target_version\","
+                     "\"firmware.auto_update\",\"firmware.update_request\"]}",
                      l.wake >= 0 ? "true" : "false", c6_wake_listening() ? "true" : "false",
                      l.wake >= 0 ? PHRASE_ID[l.wake] : PHRASE_ID[C6_WAKE_HEY_JARVIS], PHRASE_ID[0], PHRASE_ID[1],
                      PHRASE_ID[2], PHRASE_ID[3], l.followups, l.volume, i18n_locale_tag((i18n_locale_t)l.locale), locales,
@@ -317,21 +367,33 @@ static uint32_t local_hash(void)
 {
     local_t l;
     local_now(&l);
+    c6_ota_status_t up;
+    c6_ota_get_status(&up);
     uint32_t h = 2166136261u;
     const unsigned char *p = (const unsigned char *)&l;
     for (size_t i = 0; i < sizeof(l); i++) h = (h ^ p[i]) * 16777619u;
-    uint32_t extra[4] = { s_applied, s_pending, s_rejected, wifi_handover_mark() };
+    uint32_t extra[7] = { s_applied, s_pending, s_rejected, (uint32_t)up.state, s_fw_handled,
+                          s_report_installing, wifi_handover_mark() };
     p = (const unsigned char *)extra;
     for (size_t i = 0; i < sizeof(extra); i++) h = (h ^ p[i]) * 16777619u;
+    for (const char *s = up.version; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
     return h;
 }
 
 static bool build_checkin(void)
 {
-    char rep[768];
+    char rep[1024];
     char ip[16] = "";
     net_wifi_is_connected(ip, sizeof(ip));
     if (!reported_body(rep, sizeof(rep))) return false;
+    c6_ota_status_t up;
+    c6_ota_get_status(&up);
+    const char *fw_state = s_report_installing ? "installing" : c6_ota_state_name(up.state);
+    char detail[sizeof(up.detail)], version[sizeof(up.version)];
+    strlcpy(detail, up.detail, sizeof(detail));
+    strlcpy(version, up.version, sizeof(version));
+    sanitize(detail);
+    sanitize(version);
     char sync[128];
     int sn = snprintf(sync, sizeof(sync), "{\"applied_revision\":%lu,\"local_pending\":%s", (unsigned long)s_applied,
                       s_pending ? "true" : "false");
@@ -346,10 +408,11 @@ static bool build_checkin(void)
     int n = snprintf(s_req, sizeof(s_req),
                      "{\"schema\":\"kombify.edge_device.checkin.v1\",\"kind\":\"kombify-box\",\"board\":\"" BOARD_ID
                      "\",\"firmware_version\":\"%s\",\"display_name\":\"kombify Box C6\"%s%s%s,\"reported\":%s,"
-                     "\"sync\":%s,\"firmware_update\":{\"state\":\"idle\",\"detail\":\"\",\"progress_percent\":0,"
-                     "\"handled_request\":0}%s}",
+                     "\"sync\":%s,\"firmware_update\":{\"state\":\"%s\"%s%s%s,\"detail\":\"%s\","
+                     "\"progress_percent\":%u,\"handled_request\":%lu}%s}",
                      esp_app_get_description()->version, ip[0] ? ",\"local_ip\":\"" : "", ip, ip[0] ? "\"" : "", rep,
-                     sync, wifi);
+                     sync, fw_state, version[0] ? ",\"version\":\"" : "", version, version[0] ? "\"" : "", detail,
+                     up.progress_percent, (unsigned long)s_fw_handled, wifi);
     return n > 0 && (size_t)n < sizeof(s_req);
 }
 
@@ -358,14 +421,20 @@ static bool build_writeback(void)
 {
     local_t l;
     local_now(&l);
+    char target[48];
+    if (s_fw.has_target) snprintf(target, sizeof(target), "\"%s\"", s_fw.target_version);
+    else snprintf(target, sizeof(target), "null");
     int n = snprintf(s_req, sizeof(s_req),
                      "{\"schema\":\"" SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\"},"
-                     "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\"%s%s%s}",
+                     "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\"%s%s%s,"
+                     "\"firmware\":{\"channel\":\"stable\",\"target_version\":%s,\"auto_update\":%s,"
+                     "\"update_request\":%lu}}",
                      l.wake >= 0 ? "true" : "false", PHRASE_ID[l.wake >= 0 ? l.wake : C6_WAKE_HEY_JARVIS],
                      l.followups, l.volume, i18n_locale_tag((i18n_locale_t)l.locale),
                      kbx_design_chosen() ? ",\"display\":{\"design\":\"" : "",
                      kbx_design_chosen() ? kbx_design_id((kbx_design_t)l.design) : "",
-                     kbx_design_chosen() ? "\"}" : "");
+                     kbx_design_chosen() ? "\"}" : "",
+                     target, s_fw.auto_update ? "true" : "false", (unsigned long)s_fw.update_request);
     return n > 0 && (size_t)n < sizeof(s_req);
 }
 
@@ -418,6 +487,11 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     const cJSON *locale = cJSON_GetObjectItemCaseSensitive(root, "locale");
     const cJSON *display = cJSON_GetObjectItemCaseSensitive(root, "display");
     const cJSON *dsg = cJSON_IsObject(display) ? cJSON_GetObjectItemCaseSensitive(display, "design") : NULL;
+    const cJSON *firmware = cJSON_GetObjectItemCaseSensitive(root, "firmware");
+    const cJSON *fwch = cJSON_IsObject(firmware) ? cJSON_GetObjectItemCaseSensitive(firmware, "channel") : NULL;
+    const cJSON *fwtg = cJSON_IsObject(firmware) ? cJSON_GetObjectItemCaseSensitive(firmware, "target_version") : NULL;
+    const cJSON *fwau = cJSON_IsObject(firmware) ? cJSON_GetObjectItemCaseSensitive(firmware, "auto_update") : NULL;
+    const cJSON *fwrq = cJSON_IsObject(firmware) ? cJSON_GetObjectItemCaseSensitive(firmware, "update_request") : NULL;
     kbx_design_t design = KBX_DESIGN_WATCH;
     int phrase_idx = -1;
     for (int i = 0; phrase && cJSON_IsString(phrase) && i < C6_WAKE_COUNT; i++)
@@ -429,6 +503,11 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     else if (locale && !locale_known(locale)) *reason = "locale";
     else if (display && !cJSON_IsObject(display)) *reason = "display";
     else if (dsg && (!cJSON_IsString(dsg) || !kbx_design_from_id(dsg->valuestring, &design))) *reason = "display.design";
+    else if (firmware && !cJSON_IsObject(firmware)) *reason = "firmware";
+    else if (fwch && (!cJSON_IsString(fwch) || strcmp(fwch->valuestring, "stable"))) *reason = "firmware.channel";
+    else if (fwtg && !cJSON_IsNull(fwtg) && (!cJSON_IsString(fwtg) || !fw_update_version_valid(fwtg->valuestring))) *reason = "firmware.target_version";
+    else if (fwau && !cJSON_IsBool(fwau)) *reason = "firmware.auto_update";
+    else if (fwrq && !whole(fwrq, 2147483647.0)) *reason = "firmware.update_request";
     if (*reason) goto done;
 
     if (*revision < s_applied) {
@@ -453,11 +532,26 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     /* The screen is built once at start: the choice is stored and the UI
      * timer restarts the box into it when it is idle (c6_ui.c). */
     if (dsg && (kbx_design_stored() != design || !kbx_design_chosen())) (void)kbx_design_set(design);
+    if (firmware) {
+        s_fw.valid = true;
+        if (fwau) s_fw.auto_update = cJSON_IsTrue(fwau);
+        if (fwtg) {
+            if (cJSON_IsNull(fwtg)) {
+                s_fw.has_target = false;
+                s_fw.target_version[0] = '\0';
+            } else {
+                s_fw.has_target = true;
+                strlcpy(s_fw.target_version, fwtg->valuestring, sizeof(s_fw.target_version));
+            }
+        }
+        if (fwrq) s_fw.update_request = (uint32_t)fwrq->valuedouble;
+    }
     out = APPLIED;
-    ESP_LOGI(TAG, "applied revision %lu: wake=%s followups=%s volume=%s locale=%s design=%s", (unsigned long)*revision,
+    ESP_LOGI(TAG, "applied revision %lu: wake=%s followups=%s volume=%s locale=%s design=%s fw_req=%lu",
+             (unsigned long)*revision,
              wake ? (cJSON_IsFalse(enabled) ? "off" : phrase ? phrase->valuestring : "on") : "-",
              mf ? "set" : "-", vol ? "set" : "-", locale ? locale->valuestring : "-",
-             dsg ? kbx_design_id(design) : "-");
+             dsg ? kbx_design_id(design) : "-", (unsigned long)s_fw.update_request);
 done:
     cJSON_Delete(root);
     return out;
@@ -689,16 +783,34 @@ static bool do_write(bool seed)
 
 /* ── schedule ────────────────────────────────────────────────────────── */
 
+static bool fw_still_wanted(void)
+{
+    if (!s_fw.valid) return false;
+    const char *cur_target = s_fw.has_target ? s_fw.target_version : "";
+    if (strcmp(cur_target, s_fw_op_target) != 0) return false;
+    return s_fw_op_manual ? s_fw.update_request == s_fw_op_request : s_fw.auto_update;
+}
+
+static bool fw_update_due(int64_t now)
+{
+    if (!s_fw.valid || !s_have_checkin || s_fw_op != FW_OP_NONE || now < s_next_fw_try_us) return false;
+    bool manual = s_fw.update_request > s_fw_handled;
+    bool automatic = !manual && s_fw.auto_update && now >= s_next_auto_us;
+    return manual || automatic;
+}
+
 typedef struct {
-    bool checkin, poll, write;
+    bool checkin, poll, write, fw_step;
 } due_t;
 
 static due_t compute_due(void)
 {
     due_t d = { 0 };
+    if (c6_ota_is_busy()) return d;
     int64_t now = esp_timer_get_time();
     local_watch(now);
     if (now < BOOT_HOLD_US || now < s_next_try_us) return d;
+    d.fw_step = (s_fw_op == FW_OP_CHECKED_PENDING_INSTALL) || fw_update_due(now);
     d.checkin = s_poke || !s_have_checkin || now - s_last_checkin_us >= CHECKIN_PERIOD_US;
     if (!d.checkin && now - s_last_checkin_us >= CHECKIN_MIN_US) d.checkin = local_hash() != s_report_hash;
     d.poll = !d.checkin && now - s_last_poll_us >= US(s_poll_s);
@@ -710,16 +822,17 @@ void c6_edge_init(void)
 {
     kbx_design_init(KBX_DESIGN_WATCH);   /* the C6 defaults to the watch design */
     load_state();
+    s_next_auto_us = esp_timer_get_time() + AUTO_UPDATE_FIRST_US;
     local_now(&s_snap);
     s_snap_valid = true;
-    ESP_LOGI(TAG, "edge sync: applied revision %lu, local change %s", (unsigned long)s_applied,
-             s_pending ? "pending" : "none");
+    ESP_LOGI(TAG, "edge sync: applied revision %lu, local change %s, fw handled=%lu", (unsigned long)s_applied,
+             s_pending ? "pending" : "none", (unsigned long)s_fw_handled);
 }
 
 bool c6_edge_due(void)
 {
     due_t d = compute_due();
-    return d.checkin || d.poll || d.write;
+    return d.checkin || d.poll || d.write || d.fw_step;
 }
 
 void c6_edge_poke(void)
@@ -730,8 +843,9 @@ void c6_edge_poke(void)
 
 void c6_edge_run(const char *bearer)
 {
+    if (c6_ota_is_busy()) return;
     due_t due = compute_due();
-    if (!due.checkin && !due.poll && !due.write) return;
+    if (!due.checkin && !due.poll && !due.write && !due.fw_step) return;
     int64_t t0 = esp_timer_get_time();
     char sub[SUB_MAX], id[ID_MAX];
     bool ok = token_subject(bearer, sub, sizeof(sub)) && derive_device_id(sub, id, sizeof(id));
@@ -748,11 +862,52 @@ void c6_edge_run(const char *bearer)
         s_seen_valid = false;
         s_rejected = 0;
         s_stale_rev = 0;
+        memset(&s_fw, 0, sizeof(s_fw));
+        s_fw_handled = 0;
+        s_fw_op = FW_OP_NONE;
         persist();
         due.checkin = true;
     }
     bool seed = false, need_checkin = false;
     s_poke = false;
+
+    /* Finish an OTA check previously launched by edge sync before running
+     * any further check-in/poll work. */
+    if (ok && s_fw_op == FW_OP_CHECKED_PENDING_INSTALL) {
+        c6_ota_status_t up;
+        c6_ota_get_status(&up);
+        if (up.state == C6_OTA_AVAILABLE && fw_still_wanted()) {
+            /* Report "installing" before the download + reboot take over. */
+            s_report_installing = true;
+            (void)do_checkin(&seed);
+            s_report_installing = false;
+            s_report_hash = 0;
+            if (fw_still_wanted() && c6_voice_state() == C6_VOICE_IDLE) {
+                bool counter_ok = !s_fw_op_manual || commit_fw_handled(s_fw_op_request) == ESP_OK;
+                s_fw_op = FW_OP_NONE;
+                if (!counter_ok) {
+                    s_next_fw_try_us = esp_timer_get_time() + UPDATE_RETRY_US;
+                } else {
+                    if (!s_fw_op_manual) s_next_auto_us = esp_timer_get_time() + AUTO_UPDATE_PERIOD_US;
+                    ESP_LOGI(TAG, "firmware %s installing", up.version);
+                    if (c6_ota_install_update() != ESP_OK) {
+                        ESP_LOGW(TAG, "firmware install could not start");
+                        s_next_fw_try_us = esp_timer_get_time() + UPDATE_RETRY_US;
+                    }
+                    return;
+                }
+            } else {
+                s_fw_op = FW_OP_NONE;
+            }
+        } else {
+            ESP_LOGI(TAG, "firmware check result %s (%s)", c6_ota_state_name(up.state), up.detail);
+            if (s_fw_op_manual) (void)commit_fw_handled(s_fw_op_request);
+            else s_next_auto_us = esp_timer_get_time() + AUTO_UPDATE_PERIOD_US;
+            s_fw_op = FW_OP_NONE;
+            due.checkin = true;
+        }
+    }
+
     if (ok && due.checkin) ok = do_checkin(&seed);
     else if (ok && due.poll) ok = do_poll(&seed, &need_checkin);
     if (ok && need_checkin) ok = do_checkin(&seed);
@@ -770,11 +925,32 @@ void c6_edge_run(const char *bearer)
     }
     ESP_LOGI(TAG, "cycle %s in %d ms (checkin=%d poll=%d)", ok ? "ok" : "failed",
              (int)((esp_timer_get_time() - t0) / 1000), (int)due.checkin, (int)due.poll);
+
+    /* Trigger an async OTA check cleanly when idle (Gateway TLS is closed). */
+    int64_t now = esp_timer_get_time();
+    if (ok && !c6_ota_is_busy() && c6_voice_state() == C6_VOICE_IDLE && fw_update_due(now)) {
+        bool manual = s_fw.update_request > s_fw_handled;
+        s_fw_op_manual = manual;
+        s_fw_op_request = s_fw.update_request;
+        strlcpy(s_fw_op_target, s_fw.has_target ? s_fw.target_version : "", sizeof(s_fw_op_target));
+        ESP_LOGI(TAG, "firmware %s check target=%s", manual ? "requested" : "auto",
+                 s_fw_op_target[0] ? s_fw_op_target : "latest");
+        if (c6_ota_check_update(s_fw_op_target[0] ? s_fw_op_target : NULL) == ESP_OK) {
+            s_fw_op = FW_OP_CHECKED_PENDING_INSTALL;
+            s_report_hash = 0;
+        } else {
+            s_next_fw_try_us = now + UPDATE_RETRY_US;
+        }
+    }
+
     wifi_handover_apply(s_id);
 }
 
 unsigned c6_edge_wait_ms(unsigned max_ms)
 {
+    if (s_fw_op == FW_OP_CHECKED_PENDING_INSTALL) {
+        return max_ms < 2000u ? max_ms : 2000u;
+    }
     int64_t next = s_last_poll_us + US(s_poll_s);
     int64_t ms = (next - esp_timer_get_time()) / 1000;
     if (ms < 1000) ms = 1000;
@@ -784,11 +960,13 @@ unsigned c6_edge_wait_ms(unsigned max_ms)
 void c6_edge_log_status(void)
 {
     ESP_LOGI(TAG, "edge: device=%s applied=%lu seen=%s%lu pending=%d rejected=%lu last_http=%d checkin=%s poll=%ds "
-             "stale=%lu/%ds",
+             "stale=%lu/%ds fw_auto=%d fw_target=%s fw_req=%lu fw_handled=%lu",
              s_id[0] ? s_id : "-", (unsigned long)s_applied, s_seen_valid ? "" : "?", (unsigned long)s_seen_rev,
              (int)s_pending, (unsigned long)s_rejected, s_last_status, s_have_checkin ? "yes" : "no", s_poll_s,
              (unsigned long)s_stale_rev,
-             s_stale_rev ? (int)((esp_timer_get_time() - s_stale_first_us) / 1000000) : 0);
+             s_stale_rev ? (int)((esp_timer_get_time() - s_stale_first_us) / 1000000) : 0,
+             (int)s_fw.auto_update, s_fw.has_target ? s_fw.target_version : "latest",
+             (unsigned long)s_fw.update_request, (unsigned long)s_fw_handled);
 }
 
 bool c6_edge_mint_device_id(const char *bearer, char *out, size_t cap)

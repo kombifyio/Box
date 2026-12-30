@@ -944,6 +944,74 @@ void fw_ota_log_status(void)
     fw_ota_log_version();
 }
 
+static bool resolve_board_via_web(char *board_out, size_t board_cap)
+{
+    char *req = heap_caps_calloc(1, 512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *resp = heap_caps_calloc(1, 2049, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    esp_http_client_handle_t client = NULL;
+    bool ok = false;
+    if (!req || !resp) goto done;
+    size_t req_len = kbx_board_fingerprint_json(req, 512);
+    if (!req_len) {
+        ESP_LOGW(TAG, "web resolver: fingerprint json unavailable");
+        goto done;
+    }
+    esp_http_client_config_t cfg = {
+        .url = FW_UPDATE_RESOLVER_URL,
+        .method = HTTP_METHOD_POST,
+        .timeout_ms = 10000,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .disable_auto_redirect = true,
+        .user_agent = "kombify-box-ota/1",
+    };
+    client = esp_http_client_init(&cfg);
+    if (!client) goto done;
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_header(client, "Accept", "application/json");
+    if (esp_http_client_open(client, (int)req_len) != ESP_OK) {
+        ESP_LOGW(TAG, "web resolver: connect failed");
+        goto done;
+    }
+    size_t sent = 0;
+    while (sent < req_len) {
+        int w = esp_http_client_write(client, req + sent, (int)(req_len - sent));
+        if (w <= 0) {
+            ESP_LOGW(TAG, "web resolver: request write failed");
+            goto done;
+        }
+        sent += (size_t)w;
+    }
+    if (esp_http_client_fetch_headers(client) < 0) {
+        ESP_LOGW(TAG, "web resolver: header fetch failed");
+        goto done;
+    }
+    int status = esp_http_client_get_status_code(client);
+    if (status != 200) {
+        ESP_LOGW(TAG, "web resolver: http=%d", status);
+        goto done;
+    }
+    int n = esp_http_client_read_response(client, resp, 2048);
+    if (n <= 0 || n > 2048 || !esp_http_client_is_complete_data_received(client) || memchr(resp, 0, (size_t)n)) {
+        ESP_LOGW(TAG, "web resolver: incomplete response");
+        goto done;
+    }
+    resp[n] = '\0';
+    if (!fw_update_resolver_parse(resp, CONFIG_IDF_TARGET, board_out, board_cap)) {
+        ESP_LOGI(TAG, "web resolver: no actionable board match");
+        goto done;
+    }
+    ESP_LOGI(TAG, "web resolver: matched board %s", board_out);
+    (void)kbx_board_set_resolved_id(board_out);
+    ok = true;
+done:
+    if (client) esp_http_client_cleanup(client);
+    free(req);
+    free(resp);
+    return ok;
+}
+
 static void check_task(void *arg)
 {
     (void)arg;
@@ -957,10 +1025,19 @@ static void check_task(void *arg)
     esp_http_client_handle_t client = NULL;
     const char *failure = "no-mem";
     if (!json || !redirect) goto done;
+    /* Unknown hardware: ask the firmware resolver once before fetching the
+     * signed manifest. Known S3 boards (kbx_board_probed_id() != NULL) skip
+     * this completely; unreachable or unknown responses fall back safely. */
+    if (kbx_board_probed_id() == NULL) {
+        char resolved[FW_UPDATE_BOARD_MAX];
+        if (!resolve_board_via_web(resolved, sizeof(resolved))) {
+            ESP_LOGI(TAG, "web resolver fallback: using %s", kbx_board_effective_id());
+        }
+    }
     char manifest_url[192];
     failure = "invalid-version";
-    /* The probed board's manifest: a box running another board's image
-     * finds and installs the image for its own hardware. */
+    /* The probed (or web-resolved) board's manifest: a box running another
+     * board's image finds and installs the image for its own hardware. */
     const char *board = kbx_board_effective_id();
     if (!fw_update_manifest_version_url_board(board, s_want_version, manifest_url, sizeof(manifest_url))) goto done;
     ESP_LOGI(TAG, "update check for board %s%s", board, kbx_board_mismatch() ? " (board_mismatch: repairs the image)" : "");

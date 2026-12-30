@@ -227,11 +227,49 @@ bool fw_update_image_board(const uint8_t *head, size_t len, char *board, size_t 
 
 bool fw_update_release_url_allowed(const char *url)
 {
-    /* The release channel is FW_UPDATE_BASE_URL and nothing else. */
+    /* Only the pinned release publisher hosts are accepted over HTTPS. */
     static const char github[] = FW_UPDATE_BASE_URL "/";
-    static const char assets[] = "https://release-assets.githubusercontent.com/";
+    static const char gh_assets[] = "https://release-assets.githubusercontent.com/";
+    static const char kbx_assets[] = FW_UPDATE_ASSETS_URL "/";
     if (!url || strstr(url, "/../") || strstr(url, "/./") || strchr(url, '#')) return false;
+    const char *scheme = strstr(url, "://");
+    if (!scheme) return false;
+    const char *authority = scheme + 3;
+    const char *path = strchr(authority, '/');
+    if (!path) return false;
+    for (const char *p = authority; p < path; ++p) {
+        if (*p == '@') return false;
+    }
+    size_t len = strlen(url);
+    if ((len >= 3 && !strcmp(url + len - 3, "/..")) || (len >= 2 && !strcmp(url + len - 2, "/."))) return false;
     for (const char *p = url; *p; ++p) if ((unsigned char)*p <= 32 || *p == '\\') return false;
     return strncmp(url, github, sizeof(github) - 1) == 0 ||
-           strncmp(url, assets, sizeof(assets) - 1) == 0;
+           strncmp(url, gh_assets, sizeof(gh_assets) - 1) == 0 ||
+           strncmp(url, kbx_assets, sizeof(kbx_assets) - 1) == 0;
+}
+
+bool fw_update_resolver_parse(const char *json, const char *expected_chip, char *out_board, size_t out_cap)
+{
+    if (!out_board || !out_cap) return false;
+    out_board[0] = '\0';
+    if (!json || !expected_chip || !expected_chip[0] || strlen(json) > 4096 || strstr(json, "\\u0000")) return false;
+    cJSON *root = cJSON_ParseWithOpts(json, NULL, true);
+    if (!cJSON_IsObject(root)) { cJSON_Delete(root); return false; }
+    const cJSON *schema = field(root, "schema_version");
+    const cJSON *chip = field(root, "chip");
+    const cJSON *matched = field(root, "matched_board");
+    const cJSON *kind = field(root, "match_kind");
+    const cJSON *manifest_url = field(root, "manifest_url");
+    bool ok = cJSON_IsNumber(schema) && schema->valuedouble == 1 &&
+        cJSON_IsString(chip) && strcmp(chip->valuestring, expected_chip) == 0 &&
+        cJSON_IsString(matched) && board_id_valid(matched->valuestring) &&
+        cJSON_IsString(kind) &&
+        (strcmp(kind->valuestring, "exact") == 0 || strcmp(kind->valuestring, "pin_variant") == 0) &&
+        cJSON_IsString(manifest_url) && fw_update_release_url_allowed(manifest_url->valuestring) &&
+        strlen(matched->valuestring) < out_cap;
+    if (ok) {
+        memcpy(out_board, matched->valuestring, strlen(matched->valuestring) + 1);
+    }
+    cJSON_Delete(root);
+    return ok;
 }

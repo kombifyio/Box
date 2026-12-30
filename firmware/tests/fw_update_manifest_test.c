@@ -122,6 +122,64 @@ int main(void)
     assert(!fw_update_is_downgrade("0.78.9", "0.78.18", false));     /* an update */
     assert(!fw_update_is_downgrade("0.78.18", "0.78.18", false));    /* the same image */
     assert(!fw_update_is_downgrade("0.1.0-dev", "0.1.0", false));    /* no order exists */
+    /* Kombify release assets host allowlist and evil-host rejections. */
+    assert(fw_update_release_url_allowed(FW_UPDATE_ASSETS_URL "/latest/box-firmware.json"));
+    assert(fw_update_release_url_allowed(FW_UPDATE_ASSETS_URL "/v0.80.7/kombify_box-waveshare-esp32c6-touch-amoled-1.8.bin"));
+    assert(!fw_update_release_url_allowed("http://assets.kombify.io/box/releases/latest/box-firmware.json"));
+    assert(!fw_update_release_url_allowed("https://assets.kombify.io/other/box-firmware.json"));
+    assert(!fw_update_release_url_allowed("https://assets.kombify.io.evil.test/box/releases/latest/box-firmware.json"));
+    assert(!fw_update_release_url_allowed("https://assets.kombify.io@evil.test/box/releases/latest/box-firmware.json"));
+    assert(!fw_update_release_url_allowed(FW_UPDATE_ASSETS_URL "/../other/box-firmware.json"));
+    assert(!fw_update_release_url_allowed(FW_UPDATE_ASSETS_URL "/v0.80.7/.."));
+    assert(!fw_update_release_url_allowed(FW_UPDATE_ASSETS_URL "/latest/box-firmware.json#frag"));
+    assert(!fw_update_release_url_allowed(FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\r\nX-Bad: 1"));
+    /* Web-Endpoint resolver parser: strict schema, chip, match_kind and URL authority. */
+    char resolved[FW_UPDATE_BOARD_MAX];
+    static const char resolver_exact[] =
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"waveshare-esp32s3-rlcd-4.2\","
+        "\"match_kind\":\"exact\",\"manifest_url\":\"" FW_UPDATE_BASE_URL "/latest/download/box-firmware-waveshare-esp32s3-rlcd-4.2.json\"}";
+    assert(fw_update_resolver_parse(resolver_exact, "esp32s3", resolved, sizeof(resolved)));
+    assert(!strcmp(resolved, "waveshare-esp32s3-rlcd-4.2"));
+    static const char resolver_variant[] =
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"waveshare-esp32s3-touch-lcd-1.85\","
+        "\"match_kind\":\"pin_variant\",\"confidence\":0.95,"
+        "\"manifest_url\":\"" FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\"}";
+    assert(fw_update_resolver_parse(resolver_variant, "esp32s3", resolved, sizeof(resolved)));
+    assert(!strcmp(resolved, "waveshare-esp32s3-touch-lcd-1.85"));
+    /* Reject unknown/untrusted match kinds, chip mismatch, bad schema, evil URLs, bad boards, duplicates, trailing junk. */
+    assert(!fw_update_resolver_parse(
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"waveshare-esp32s3-rlcd-4.2\","
+        "\"match_kind\":\"unknown\",\"manifest_url\":\"" FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)) && resolved[0] == '\0');
+    assert(!fw_update_resolver_parse(resolver_exact, "esp32c6", resolved, sizeof(resolved)));
+    assert(!fw_update_resolver_parse(resolver_exact, "esp32s3", resolved, 8));
+    assert(!fw_update_resolver_parse(
+        "{\"schema_version\":2,\"chip\":\"esp32s3\",\"matched_board\":\"waveshare-esp32s3-rlcd-4.2\","
+        "\"match_kind\":\"exact\",\"manifest_url\":\"" FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)));
+    assert(!fw_update_resolver_parse(
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"../evil\","
+        "\"match_kind\":\"exact\",\"manifest_url\":\"" FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)));
+    assert(!fw_update_resolver_parse(
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"\","
+        "\"match_kind\":\"exact\",\"manifest_url\":\"" FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)));
+    assert(!fw_update_resolver_parse(
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"waveshare-esp32s3-rlcd-4.2\","
+        "\"match_kind\":\"exact\",\"manifest_url\":\"https://evil.test/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)));
+    assert(!fw_update_resolver_parse(
+        "{\"schema_version\":1,\"chip\":\"esp32s3\",\"matched_board\":\"waveshare-esp32s3-rlcd-4.2\","
+        "\"match_kind\":\"exact\",\"manifest_url\":\"http://assets.kombify.io/box/releases/latest/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)));
+    assert(!fw_update_resolver_parse(
+        "{\"matched_board\":\"other\",\"schema_version\":1,\"chip\":\"esp32s3\","
+        "\"matched_board\":\"waveshare-esp32s3-rlcd-4.2\",\"match_kind\":\"exact\","
+        "\"manifest_url\":\"" FW_UPDATE_ASSETS_URL "/latest/box-firmware.json\"}",
+        "esp32s3", resolved, sizeof(resolved)));
+    snprintf(ambiguous, sizeof(ambiguous), "%s trailing", resolver_exact);
+    assert(!fw_update_resolver_parse(ambiguous, "esp32s3", resolved, sizeof(resolved)));
     puts("OTA manifest authority boundary passed");
     return 0;
 }

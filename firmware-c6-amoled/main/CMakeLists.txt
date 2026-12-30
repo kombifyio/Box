@@ -6,9 +6,11 @@ set(kbx_shared "${CMAKE_CURRENT_LIST_DIR}/../../firmware/components")
 
 idf_component_register(
     SRCS "c6_main.c" "c6_audio.c" "c6_voice.c" "c6_ui.c" "c6_console.c" "c6_wake.c" "c6_power.c" "c6_edge.c" "c6_sd.c"
+         "c6_ota.c"
          "${kbx_shared}/kbx_core/cloud_auth.c"
          "${kbx_shared}/kbx_core/display_design.c"
          "${kbx_shared}/kbx_core/first_setup.c"
+         "${kbx_shared}/kbx_core/fw_update_manifest.c"
          "${kbx_shared}/kbx_core/i18n.c"
          "${kbx_shared}/kbx_core/i18n_table.c"
          "${kbx_shared}/kbx_core/secure_zero.c"

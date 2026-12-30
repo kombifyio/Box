@@ -11,6 +11,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,6 +37,15 @@ bool kbx_board_mismatch(void);
 const char *kbx_board_usb_serial(void);
 /* True for a board id of a known S3 Box board. */
 bool kbx_board_id_known(const char *id);
+
+/* Store a web-resolved board id in NVS (validates [a-z0-9.-]+). Used when the
+ * local probe did not identify the hardware so kbx_board_effective_id() names
+ * the resolved board for manifest selection and image verification. */
+bool kbx_board_set_resolved_id(const char *board_id);
+
+/* Format the compact hardware fingerprint JSON for the firmware resolver.
+ * Returns bytes written (excluding NUL), or 0 on invalid args or truncation. */
+size_t kbx_board_fingerprint_json(char *out, size_t cap);
 
 /* One "board:" line (compiled, probed, source, mismatch, probe detail). */
 void kbx_board_identity_log(void);
