@@ -21,6 +21,8 @@ typedef enum {
     C6_WAKE_COUNT,
 } c6_wake_phrase_t;
 
+/** Reads the stored phrase and thresholds; call it before anything compares the settings. */
+void c6_wake_load(void);
 esp_err_t c6_wake_init(void);
 /* Selected phrase (persisted); C6_WAKE_OFF disables the engine. */
 void c6_wake_set_phrase(c6_wake_phrase_t phrase);

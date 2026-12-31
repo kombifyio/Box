@@ -32,6 +32,12 @@ static const char *TAG = "c6_ota";
 #define C6_OTA_URL_MAX       512
 #define C6_OTA_LOCATION_MAX  1536
 #define C6_OTA_CHUNK_BYTES   2048
+/* The image is fetched in small HTTP ranges on one connection. mbedTLS needs
+ * one heap block as large as the TLS record, and the server fills 16 KB records
+ * on a long response; the C6 often has no free block of that size. A record is
+ * never larger than its response. */
+#define C6_OTA_RANGE_BYTES   8192
+#define C6_OTA_RETRIES       5
 #define C6_OTA_TASK_STACK    8192
 #define C6_OTA_PROGRESS_STEP 262144
 
@@ -109,6 +115,7 @@ static bool claim_busy(void)
 
 typedef struct {
     char location[C6_OTA_LOCATION_MAX];
+    char content_range[48];
 } release_http_t;
 
 static esp_err_t release_http_event(esp_http_client_event_t *event)
@@ -120,10 +127,16 @@ static esp_err_t release_http_event(esp_http_client_event_t *event)
         if (n >= sizeof(state->location)) return ESP_ERR_INVALID_SIZE;
         memcpy(state->location, event->header_value, n + 1);
     }
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key &&
+        strcasecmp(event->header_key, "Content-Range") == 0) {
+        /* A cut value never equals the expected one. */
+        snprintf(state->content_range, sizeof(state->content_range), "%s", event->header_value);
+    }
     return ESP_OK;
 }
 
-static esp_http_client_handle_t release_open(const char *url, release_http_t *state)
+/* range: value of a Range header, or NULL for the whole file. */
+static esp_http_client_handle_t release_open(const char *url, release_http_t *state, const char *range)
 {
     if (!fw_update_release_url_allowed(url)) return NULL;
     esp_http_client_config_t config = {
@@ -139,11 +152,15 @@ static esp_http_client_handle_t release_open(const char *url, release_http_t *st
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client) return NULL;
+    if (range && esp_http_client_set_header(client, "Range", range) != ESP_OK) {
+        esp_http_client_cleanup(client);
+        return NULL;
+    }
     for (unsigned redirects = 0; redirects <= 3; ++redirects) {
-        state->location[0] = '\0';
+        state->location[0] = state->content_range[0] = '\0';
         if (esp_http_client_open(client, 0) != ESP_OK || esp_http_client_fetch_headers(client) < 0) break;
         int status = esp_http_client_get_status_code(client);
-        if (status == 200) return client;
+        if (status == (range ? 206 : 200)) return client;
         if ((status != 301 && status != 302 && status != 303 && status != 307 && status != 308) ||
             redirects == 3 || !fw_update_release_url_allowed(state->location)) {
             break;
@@ -153,6 +170,30 @@ static esp_http_client_handle_t release_open(const char *url, release_http_t *st
     }
     esp_http_client_cleanup(client);
     return NULL;
+}
+
+/* Requests image bytes [from, to) on the open connection, or on a new one when
+ * there is none or the server ended it. The answer must be exactly these bytes
+ * of a file of the size the manifest names. */
+static bool image_range_open(esp_http_client_handle_t *client, release_http_t *state, size_t from, size_t to)
+{
+    char range[40];
+    char expected[48];
+    snprintf(range, sizeof(range), "bytes=%u-%u", (unsigned)from, (unsigned)(to - 1));
+    snprintf(expected, sizeof(expected), "bytes %u-%u/%u", (unsigned)from, (unsigned)(to - 1), (unsigned)s_manifest.size);
+    if (*client) {
+        state->content_range[0] = '\0';
+        if (esp_http_client_set_header(*client, "Range", range) == ESP_OK &&
+            esp_http_client_open(*client, 0) == ESP_OK &&
+            esp_http_client_fetch_headers(*client) == (int64_t)(to - from) &&
+            esp_http_client_get_status_code(*client) == 206 && strcmp(state->content_range, expected) == 0) {
+            return true;
+        }
+        esp_http_client_cleanup(*client);
+    }
+    *client = release_open(s_url, state, range);
+    return *client && esp_http_client_get_content_length(*client) == (int64_t)(to - from) &&
+           strcmp(state->content_range, expected) == 0;
 }
 
 static void check_task(void *arg)
@@ -172,7 +213,7 @@ static void check_task(void *arg)
     ESP_LOGI(TAG, "update check for board %s (heap=%u largest=%u)", C6_BOARD_ID,
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    client = release_open(manifest_url, redirect);
+    client = release_open(manifest_url, redirect, NULL);
     failure = "manifest-unavailable";
     if (!client) goto done;
 
@@ -237,15 +278,6 @@ static void install_task(void *arg)
              (unsigned)s_manifest.size, part->label, (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
-    client = release_open(s_url, redirect);
-    failure = "download-unavailable";
-    if (!client) goto fail;
-
-    int64_t length = esp_http_client_get_content_length(client);
-    if (length >= 0 && (uint64_t)length != s_manifest.size) {
-        failure = "image-size";
-        goto fail;
-    }
     if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(&hash, PSA_ALG_SHA_256) != PSA_SUCCESS) {
         failure = "sha256-init";
         goto fail;
@@ -255,13 +287,34 @@ static void install_task(void *arg)
     size_t head_len = 0;
     size_t got = 0;
     size_t last_log = 0;
+    size_t range_end = 0;
+    unsigned retries = 0;
     while (got < s_manifest.size) {
-        size_t want = s_manifest.size - got;
-        if (want > C6_OTA_CHUNK_BYTES) want = C6_OTA_CHUNK_BYTES;
-        int n = esp_http_client_read(client, (char *)chunk, (int)want);
+        int n = 0;
+        bool open = true;
+        if (got == range_end) {
+            range_end = s_manifest.size - got > C6_OTA_RANGE_BYTES ? got + C6_OTA_RANGE_BYTES : s_manifest.size;
+            open = image_range_open(&client, redirect, got, range_end);
+        }
+        if (open) {
+            size_t want = range_end - got;
+            if (want > C6_OTA_CHUNK_BYTES) want = C6_OTA_CHUNK_BYTES;
+            n = esp_http_client_read(client, (char *)chunk, (int)want);
+        }
         if (n <= 0) {
-            failure = "incomplete-image";
-            goto fail;
+            /* Closing the connection returns its memory; continue at the same byte. */
+            if (client) esp_http_client_cleanup(client);
+            client = NULL;
+            range_end = got;
+            if (++retries > C6_OTA_RETRIES) {
+                failure = got ? "incomplete-image" : "download-unavailable";
+                goto fail;
+            }
+            ESP_LOGW(TAG, "download interrupted at %u/%u, retry %u (heap=%u largest=%u)", (unsigned)got,
+                     (unsigned)s_manifest.size, retries, (unsigned)esp_get_free_heap_size(),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            vTaskDelay(pdMS_TO_TICKS(1000 * retries));
+            continue;
         }
         if (psa_hash_update(&hash, chunk, (size_t)n) != PSA_SUCCESS) {
             failure = "sha256-update";
@@ -303,6 +356,7 @@ static void install_task(void *arg)
             }
         }
         got += (size_t)n;
+        if (got == range_end) retries = 0;
         unsigned pct = (unsigned)((got * 100ULL) / s_manifest.size);
         set_status(C6_OTA_INSTALLING, "download", pct);
         if (got - last_log >= C6_OTA_PROGRESS_STEP || got == s_manifest.size) {

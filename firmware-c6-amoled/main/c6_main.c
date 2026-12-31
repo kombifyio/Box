@@ -102,6 +102,8 @@ void app_main(void)
     (void)first_setup_begin();
     ESP_ERROR_CHECK(c6_audio_init());
     ESP_ERROR_CHECK(c6_voice_init());
+    /* Before the edge sync, which takes the stored values as unchanged. */
+    c6_wake_load();
     c6_edge_init();
     ESP_ERROR_CHECK(c6_ui_start());
     ESP_ERROR_CHECK(c6_wake_init());

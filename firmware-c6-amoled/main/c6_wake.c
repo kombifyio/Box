@@ -271,10 +271,14 @@ bool c6_wake_set_manifest_cutoff(float cutoff)
     return set_cutoff("cut", &s_manifest_override, cutoff);
 }
 
-esp_err_t c6_wake_init(void)
+void c6_wake_load(void)
 {
     load_phrase();
     load_cutoffs();
+}
+
+esp_err_t c6_wake_init(void)
+{
     /* Above LVGL (4): at priority 3 the orb animation starved the engine and
      * a tap waited 1.5 s for it to release the microphone. Inference takes
      * about 6 ms per 30 ms, so the screen keeps most of the CPU. */
