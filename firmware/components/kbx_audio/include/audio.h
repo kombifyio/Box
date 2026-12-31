@@ -93,6 +93,10 @@ typedef enum {
     AUDIO_CUE_STYLE_COUNT
 } audio_cue_style_t;
 void audio_cue_play(audio_cue_t cue);
+/* One tone of the calling signal (425 Hz, 0.4 s) while a conversation connects;
+ * stop fades a running one within 10 ms. Off together with the cues. */
+void audio_signal_tone(void);
+void audio_signal_stop(void);
 bool audio_cues_enabled(void);
 void audio_cues_set_enabled(bool on);
 audio_cue_style_t audio_cue_style(void);

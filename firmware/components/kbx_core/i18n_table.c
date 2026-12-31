@@ -2,7 +2,7 @@
 #include "i18n.h"
 
 const char *const kbx_i18n_EN[I18N__COUNT] = {
-    [I18N_CONVERSATION] = "Conversation",
+    [I18N_CONVERSATION] = "Voice Agent",
     [I18N_CLOUD_PAIR] = "Connect SpeechKit",
     [I18N_CLOUD_CONNECTED] = "Connected",
     [I18N_CLOUD_SCAN] = "Scan with your phone",
@@ -106,7 +106,7 @@ const char *const kbx_i18n_EN[I18N__COUNT] = {
 };
 
 const char *const kbx_i18n_DE[I18N__COUNT] = {
-    [I18N_CONVERSATION] = "Unterhaltung",
+    [I18N_CONVERSATION] = "Voice Agent",
     [I18N_CLOUD_PAIR] = "SpeechKit verbinden",
     [I18N_CLOUD_CONNECTED] = "Verbunden",
     [I18N_CLOUD_SCAN] = "Mit dem Handy scannen",
@@ -210,7 +210,7 @@ const char *const kbx_i18n_DE[I18N__COUNT] = {
 };
 
 const char *const kbx_i18n_ES[I18N__COUNT] = {
-    [I18N_CONVERSATION] = "Conversación",
+    [I18N_CONVERSATION] = "Voice Agent",
     [I18N_CLOUD_PAIR] = "Conectar SpeechKit",
     [I18N_CLOUD_CONNECTED] = "Conectado",
     [I18N_CLOUD_SCAN] = "Escanea con tu móvil",
@@ -314,7 +314,7 @@ const char *const kbx_i18n_ES[I18N__COUNT] = {
 };
 
 const char *const kbx_i18n_FR[I18N__COUNT] = {
-    [I18N_CONVERSATION] = "Conversation",
+    [I18N_CONVERSATION] = "Voice Agent",
     [I18N_CLOUD_PAIR] = "Connecter SpeechKit",
     [I18N_CLOUD_CONNECTED] = "Connecté",
     [I18N_CLOUD_SCAN] = "Scannez avec le mobile",
@@ -418,7 +418,7 @@ const char *const kbx_i18n_FR[I18N__COUNT] = {
 };
 
 const char *const kbx_i18n_ZH_HANS[I18N__COUNT] = {
-    [I18N_CONVERSATION] = "对话",
+    [I18N_CONVERSATION] = "Voice Agent",
     [I18N_CLOUD_PAIR] = "连接 SpeechKit",
     [I18N_CLOUD_CONNECTED] = "已连接",
     [I18N_CLOUD_SCAN] = "用手机扫描",
@@ -522,7 +522,7 @@ const char *const kbx_i18n_ZH_HANS[I18N__COUNT] = {
 };
 
 const char *const kbx_i18n_AR[I18N__COUNT] = {
-    [I18N_CONVERSATION] = "محادثة",
+    [I18N_CONVERSATION] = "Voice Agent",
     [I18N_CLOUD_PAIR] = "ربط SpeechKit",
     [I18N_CLOUD_CONNECTED] = "متصل",
     [I18N_CLOUD_SCAN] = "امسح بهاتفك",

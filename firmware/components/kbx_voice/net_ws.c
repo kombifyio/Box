@@ -275,6 +275,10 @@ static int64_t s_talk_max_us = TALK_MAX_US_DEFAULT; /* setting, NVS kbx_assist *
 /* First reply of a Companion turn: its first content measures 13 to 17 s. */
 #define SWITCH_REPLY_US ((int64_t)60 * 1000 * 1000)
 #define TALK_NO_INPUT_US ((int64_t)15 * 1000 * 1000)
+/* A conversation with the Companion ends on the server: it asks after 75 s of
+ * silence whether anybody is there and ends 15 s later (client feature
+ * "goodbye"). The box only ends it itself when that never came. */
+#define TALK_CONVERSATION_NO_INPUT_US ((int64_t)100 * 1000 * 1000)
 
 /* Outbound/lifetime gate. Outside the WS callback the order is client ->
  * state -> PCM. Release state BEFORE any websocket send/close/destroy:
@@ -315,6 +319,13 @@ static bool s_mode_initial;
 static int64_t s_mode_deadline_us;
 static char s_mode_request_id[48];
 static char s_last_mode_receipt[KBX_VOICE_CONTROL_ID_MAX + 1U];
+/* "Let's talk" said to Assist. The engine for single answers cannot hold a
+ * conversation, so the box leaves that session after the answer and opens one
+ * with the account's voice model on the history the receipt names. What is said
+ * meanwhile waits in the FIFO like at every start. */
+static bool s_assist_open;   /* the running session was opened for single answers */
+static bool s_talk_session;  /* this request goes on as such a conversation */
+static char s_talk_history[KBX_VOICE_CONTROL_ID_MAX + 1U];
 static volatile bool s_media_ready;
 static volatile bool s_capture_running;
 static volatile bool s_capture_started;
@@ -720,7 +731,16 @@ static EXT_RAM_BSS_ATTR kbx_voice_text_t s_text;
 
 static int64_t no_input_us(void)
 {
+    if (s_conversation && s_session_agent) return TALK_CONVERSATION_NO_INPUT_US;
     return s_followup_turn ? TALK_FOLLOWUP_NO_INPUT_US : TALK_NO_INPUT_US;
+}
+
+/* How long one turn may run. The silence a conversation allows comes on top, so
+ * whoever speaks late is not cut off. */
+static int64_t turn_max_us(void)
+{
+    return s_talk_max_us + ((s_conversation || s_mode_pending) && s_session_agent ?
+        TALK_CONVERSATION_NO_INPUT_US : 0);
 }
 
 /* UTF-8 tail ends in "?", fullwidth U+FF1F or Arabic U+061F. */
@@ -816,6 +836,45 @@ static void caption_feed(net_ws_caption_kind_t kind, const char *text, bool done
     s_cap_final = done;
     s_cap_seq++;
     portEXIT_CRITICAL(&s_cap_mux);
+}
+
+/* The last two exchanges of this request, for the conversation that follows
+ * Assist: [older, latest][person, voice]. Caller holds s_lock. Never logged or
+ * stored, and wiped with the request. */
+static EXT_RAM_BSS_ATTR char s_said[2][2][CAPTION_MAX];
+
+static void said_note(net_ws_caption_kind_t kind)
+{
+    const bool voice = kind == NET_WS_CAPTION_OUTPUT;
+    if (!voice && s_said[1][1][0]) {
+        memcpy(s_said[0], s_said[1], sizeof(s_said[0]));
+        memset(s_said[1], 0, sizeof(s_said[1]));
+    }
+    portENTER_CRITICAL(&s_cap_mux);
+    strlcpy(s_said[1][voice], s_cap_text, CAPTION_MAX);
+    portEXIT_CRITICAL(&s_cap_mux);
+}
+
+/* ,"earlier":[...] for the start frame; empty when nothing fits. */
+static void said_json(char *out, size_t capacity)
+{
+    static const char key[] = ",\"earlier\":";
+    out[0] = '\0';
+    cJSON *lines = cJSON_CreateArray();
+    for (unsigned i = 0; lines && i < 4U; ++i) {
+        const char *text = s_said[i / 2U][i % 2U];
+        if (!text[0]) continue;
+        cJSON *line = cJSON_CreateObject();
+        cJSON_AddStringToObject(line, "role", i % 2U ? "assistant" : "user");
+        cJSON_AddStringToObject(line, "text", text);
+        cJSON_AddItemToArray(lines, line);
+    }
+    if (cJSON_GetArraySize(lines) && capacity > sizeof(key) + 8U) {
+        memcpy(out, key, sizeof(key));
+        if (!cJSON_PrintPreallocated(lines, out + sizeof(key) - 1U,
+                                     (int)(capacity - sizeof(key)), false)) out[0] = '\0';
+    }
+    cJSON_Delete(lines);
 }
 
 bool net_ws_caption(char *out, size_t capacity, net_ws_caption_kind_t *kind, bool *final,
@@ -914,6 +973,9 @@ static void cancel_request(void)
     s_switch_active = false;
     s_last_switch_receipt[0] = '\0';
     memset(&s_switch, 0, sizeof(s_switch)); /* the replayed speech is never kept */
+    s_assist_open = s_talk_session = false;
+    s_talk_history[0] = '\0';
+    memset(s_said, 0, sizeof(s_said));
     s_talk_active = false;
     cue_listen_end();
     s_media_ready = false;
@@ -1115,7 +1177,7 @@ static bool begin_capture_turn(bool play_cue)
     s_cancel_ack_deadline_us = 0;
     int64_t now = esp_timer_get_time();
     s_no_input_deadline_us = s_media_ready ? now + no_input_us() : 0;
-    s_request_deadline_us = now + (s_media_ready ? s_talk_max_us : TALK_STARTUP_US);
+    s_request_deadline_us = now + (s_media_ready ? turn_max_us() : TALK_STARTUP_US);
     audio_play_agent_flush();
     audio_play_agent_resume();
     downlink_reset();
@@ -1556,6 +1618,8 @@ static esp_err_t mint_session(bool prepare, uint32_t epoch)
     if (agent_route) {
         if (bench_agent) {
             /* no Assist history on a self-hosted server */
+        } else if (!prepare && s_talk_session) {
+            strlcpy(s_assist_session_id, s_talk_history, sizeof(s_assist_session_id));
         } else if (s_warm_history[0] && s_warm_history_epoch == epoch) {
             strlcpy(s_assist_session_id, s_warm_history, sizeof(s_assist_session_id));
         } else {
@@ -1642,7 +1706,7 @@ static esp_err_t mint_session(bool prepare, uint32_t epoch)
             s_session_agent = agent_route;
             /* The history now belongs to this session; a plain session binds
              * none, so a Companion history stays for the next attempt. */
-            if (agent_route) s_warm_history[0] = '\0';
+            if (agent_route && (prepare || !s_talk_session)) s_warm_history[0] = '\0';
             strlcpy(s_session_auth, s_http_auth, sizeof(s_session_auth));
             out = ESP_OK;
         }
@@ -1955,7 +2019,7 @@ static void handle_ws_text(const char *buf, size_t length)
             const bool verifying = cJSON_IsString(js) && !strcmp(js->valuestring, "verifying");
             if (verifying && !s_media_ready) {
                 s_media_ready = true;
-                s_request_deadline_us = esp_timer_get_time() + s_talk_max_us;
+                s_request_deadline_us = esp_timer_get_time() + turn_max_us();
                 s_no_input_deadline_us = esp_timer_get_time() + no_input_us();
                 if (!s_t_listen) s_t_listen = esp_timer_get_time();
                 xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
@@ -1969,7 +2033,7 @@ static void handle_ws_text(const char *buf, size_t length)
                 confirm_wake_locked();
                 s_media_ready = true;
                 s_turn_listened = true;
-                s_request_deadline_us = esp_timer_get_time() + s_talk_max_us;
+                s_request_deadline_us = esp_timer_get_time() + turn_max_us();
                 s_no_input_deadline_us = s_mode_pending ? 0 : esp_timer_get_time() + no_input_us();
                 if (!s_t_listen) {
                     s_t_listen = esp_timer_get_time();
@@ -2081,6 +2145,10 @@ static void handle_ws_text(const char *buf, size_t length)
                  * conversation this receipt opens only now. */
                 s_conversation = receipt.mode == KBX_VOICE_MODE_CONVERSATION &&
                     !(pending_match && s_mode_stopped);
+                if (s_conversation && s_assist_open)
+                    strlcpy(s_talk_history, receipt.conversation_session_id, sizeof(s_talk_history));
+                else
+                    s_talk_history[0] = '\0';
                 if (pending_match) {
                     s_mode_pending = false;
                     s_mode_sent = false;
@@ -2144,8 +2212,10 @@ static void handle_ws_text(const char *buf, size_t length)
                 bool done = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "done"));
                 if (!strcmp(jt2->valuestring, "input_transcript")) {
                     caption_feed(NET_WS_CAPTION_INPUT, text->valuestring, done);
+                    said_note(NET_WS_CAPTION_INPUT);
                 } else if (!strcmp(jt2->valuestring, "output_transcript")) {
                     caption_feed(NET_WS_CAPTION_OUTPUT, text->valuestring, done);
+                    said_note(NET_WS_CAPTION_OUTPUT);
                 }
                 const cJSON *jev2 = cJSON_GetObjectItemCaseSensitive(root, "event_type");
                 if (!strcmp(jt2->valuestring, "output_transcript") ||
@@ -2212,7 +2282,7 @@ static void handle_ws_text(const char *buf, size_t length)
                 s_uplink_stopped = false;
                 s_no_input_deadline_us = now + no_input_us();
             }
-            s_request_deadline_us = now + s_talk_max_us;
+            s_request_deadline_us = now + turn_max_us();
             if (s_talk_active && !s_audio_end_sent) {
                 box_status_set(KBX_HOST_LISTENING);
             }
@@ -2290,9 +2360,12 @@ static const char *speech_voice(void)
     }
 }
 
-/* A Companion wake start (capabilities and wake candidate) is about 510
- * bytes; both senders use this size and send nothing when it does not fit. */
+/* A Companion wake start (capabilities, wake candidate, intent) is about 590
+ * bytes; both senders use this size and send nothing when it does not fit. A
+ * conversation that follows Assist brings the last lines along and goes out
+ * from a buffer of its own. */
 #define START_FRAME_MAX 768
+#define TALK_START_MAX 4096
 
 /* Caller holds s_lock. Server VAD commits turns (toggle-talk: box listens
  * until the user taps again); protocol.go StartFrame.ActivityDetection.
@@ -2356,10 +2429,31 @@ static int build_start_locked(char *start_frame, size_t capacity)
          * voices. The wake candidate goes along so the server verifies it and
          * cuts the phrase off, and the Companion hears the request instead of
          * the wake word. */
+        /* What the person opened. A phrase or a tap for a conversation gets the
+         * account's voice model at once, not the engine for single answers; an
+         * older server takes the mode request that follows, as before. With
+         * "goodbye" the server ends the conversation (client feature). */
+        const bool talk = s_talk_session || s_conversation || s_mode_pending;
+        s_assist_open = s_wake_turn && !talk;
+        if (s_talk_session) {
+            /* Already a conversation, with a history of its own: nothing to
+             * switch, so no mode control. */
+            static EXT_RAM_BSS_ATTR char earlier[TALK_START_MAX - START_FRAME_MAX];
+            said_json(earlier, sizeof(earlier));
+            int length = snprintf(start_frame, capacity,
+                "{\"type\":\"start\",\"media_transport\":\"websocket\",%s,"
+                "\"intent\":\"conversation\",\"client_features\":[\"goodbye\"],"
+                "\"activity_detection\":{\"automatic\":true}%s%s}", lang, caps_block, earlier);
+            memset(earlier, 0, sizeof(earlier));
+            return length;
+        }
         return snprintf(start_frame, capacity,
-            "{\"type\":\"start\",\"media_transport\":\"websocket\",%s,"
+            "{\"type\":\"start\",\"media_transport\":\"websocket\",%s%s,"
+            "\"client_features\":[\"goodbye\"],"
             "\"conversation_control\":{\"version\":1,\"mode\":\"oneshot\"},"
-            "\"activity_detection\":{\"automatic\":true}%s%s}", lang, caps_block, wake_block);
+            "\"activity_detection\":{\"automatic\":true}%s%s}", lang,
+            talk ? ",\"intent\":\"conversation\"" : s_wake_turn ? ",\"intent\":\"assist\"" : "",
+            caps_block, wake_block);
     }
     /* Front door: a plain session asks the server to recognise spoken mode
      * commands and Companion requests in the final transcript and to answer
@@ -2416,10 +2510,12 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t id, void 
         uint32_t freeh = esp_get_free_heap_size();
         ESP_LOGI(TAG, "ws connected in %d ms (heap free=%u, delta since open=%d) - sending start",
                  (int)s_ws_dial_ms, (unsigned)freeh, (int)((int64_t)s_heap_at_open - (int64_t)freeh));
-        char start_frame[START_FRAME_MAX];
+        /* One socket, one task: not on its stack. */
+        static EXT_RAM_BSS_ATTR char start_frame[TALK_START_MAX];
         int len = build_start_locked(start_frame, sizeof(start_frame));
         int sent = s_client && len > 0 && (size_t)len < sizeof(start_frame) ?
             esp_websocket_client_send_text(s_client, start_frame, len, pdMS_TO_TICKS(2000)) : -1;
+        memset(start_frame, 0, sizeof(start_frame));
         s_ws_connected = sent > 0 && sent == len;
         s_start_sent = s_ws_connected;
         if (!s_t_ws) s_t_ws = esp_timer_get_time();
@@ -2637,6 +2733,23 @@ static esp_err_t acquire_session(void)
     s_t_path = s_retry_cold ? "warm-retry" :
         (s_warm_history[0] && s_warm_history_epoch == epoch) ? "history" : "cold";
     esp_err_t err = mint_session(false, epoch);
+    if (err != ESP_OK && s_talk_session &&
+        s_attempt_err.http_status >= 400 && s_attempt_err.http_status < 500 &&
+        !kbx_voice_error_holds_turn(s_attempt_err.kind)) {
+        /* The history of the conversation was refused: open one like the second
+         * wake phrase does, so the person still gets the conversation. */
+        ESP_LOGW(TAG, "conversation history refused (http %d code=%s); a new one is opened",
+                 s_attempt_err.http_status, s_attempt_err.code[0] ? s_attempt_err.code : "-");
+        memset(&s_attempt_err, 0, sizeof(s_attempt_err));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_requested && s_session_revision == s_revision) {
+            s_talk_session = false;
+            s_conversation = false;
+            queue_conversation_mode(true);
+        }
+        xSemaphoreGive(s_lock);
+        err = mint_session(false, epoch);
+    }
     if (err != ESP_OK && s_turn_bound && s_turn_target[0] &&
         s_attempt_err.http_status >= 400 && s_attempt_err.http_status < 500) {
         /* The bound target was refused (it is not registered, not available or
@@ -3020,6 +3133,29 @@ static void restart_session(const char *why, kbx_voice_error_kind_t cause_kind)
      * unverified silent candidate until the server confirms wake_verified or
      * the person taps. */
     if (!s_wake_silent && box_status_get(NULL) != KBX_HOST_LISTENING) box_status_set(KBX_HOST_WAKE);
+    xSemaphoreGive(s_lock);
+}
+
+/* Caller is the lifecycle task; the microphone just started for the first turn
+ * of the conversation the person asked Assist for. The Assist session goes and
+ * the next open binds the conversation's own history; the words wait in the
+ * FIFO, exactly as for a refused start. */
+static void open_talk_session(void)
+{
+    restart_session("talk", KBX_VOICE_ERR_NONE);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_requested) {
+        s_talk_session = true;
+        s_assist_open = false;
+        s_wake_turn = false;
+        s_followup_turn = false;
+        s_restarts = 0;
+        s_restart_at_us = 0;
+        s_t_tap = esp_timer_get_time();
+        s_t_history = s_t_session = s_t_ws = s_t_listen = s_t_uplink = s_t_reply = 0;
+        s_t_logged = false;
+        s_t_path = "talk";
+    }
     xSemaphoreGive(s_lock);
 }
 
@@ -3438,7 +3574,7 @@ static void net_ws_task(void *arg)
                 send_pending_mode();
                 send_pending_text();
                 for (unsigned n = 0; n < UPLINK_BURST_FRAMES && drain_uplink(); ++n) { }
-                bool capture_next = false;
+                bool capture_next = false, talk_next = false;
                 xSemaphoreTake(s_lock, portMAX_DELAY);
                 /* Keep conversation context through the reply. Only its real
                  * EOF and local playback drain allow another microphone turn;
@@ -3484,9 +3620,12 @@ static void net_ws_task(void *arg)
                         cancel_request();
                     } else if (action == KBX_VOICE_REPLY_LISTEN) {
                         capture_next = begin_capture_turn(true);
-                        if (capture_next) {
+                        talk_next = capture_next && s_assist_open && s_talk_history[0];
+                        if (talk_next) {
+                            ESP_LOGI(TAG, "the Assist session hands over to a conversation");
+                        } else if (capture_next) {
                             ESP_LOGI(TAG, "follow-up listening (silence limit=%u s)",
-                                (unsigned)(TALK_NO_INPUT_US / 1000000));
+                                (unsigned)(no_input_us() / 1000000));
                         } else {
                             ++s_talk_faults;
                             publish_locked(KBX_VOICE_ERR_UNKNOWN, 0, "microphone");
@@ -3496,6 +3635,10 @@ static void net_ws_task(void *arg)
                 }
                 xSemaphoreGive(s_lock);
                 if (capture_next) xTaskNotifyGive(s_talk_task);
+                if (talk_next) {
+                    open_talk_session();
+                    continue;
+                }
             }
         } else if (!s_requested) {
             warm_tick(wifi, prov, cloud);
@@ -3505,6 +3648,54 @@ static void net_ws_task(void *arg)
         net_wifi_set_low_latency(s_requested);
         /* Drain faster than capture so startup PCM catches up in order. */
         vTaskDelay(pdMS_TO_TICKS(s_media_ready ? 5 : 20));
+    }
+}
+
+/* The calling signal while a conversation connects (docs/VOICE-MODES-PLAN.md,
+ * 6.2): a tone of 0.4 s every 2 s until the session listens. Speech always
+ * wins: whoever talks ends it, and who talks from the start never hears it. It
+ * sounds only where echo cancellation keeps the microphone open through it, and
+ * the level is judged only between two tones. Runs with every 20 ms frame. */
+#define SIGNAL_FIRST_MS  500U  /* after the listening cue */
+#define SIGNAL_EVERY_MS  2000U
+#define SIGNAL_DEAF_MS   650U  /* a tone, its way through the speaker and the room */
+typedef struct {
+    uint32_t ms;       /* since this capture started */
+    uint32_t tone_ms;  /* when the last tone began, 0 = none yet */
+    float floor;       /* quietest level so far, mean square */
+    unsigned loud;     /* frames in a row above it */
+    bool over;
+} signal_t;
+
+static void signal_frame(signal_t *sig, const int16_t *frame)
+{
+    if (sig->over) return;
+    sig->ms += 20U;
+    const bool conversation = s_conversation || s_mode_pending || s_talk_session;
+    if (s_turn_listened || !conversation || s_wake_silent || !audio_aec_active()) {
+        sig->over = s_turn_listened || !conversation;
+        if (sig->tone_ms) audio_signal_stop();
+        return;
+    }
+    const bool deaf = sig->ms < 300U || (sig->tone_ms && sig->ms - sig->tone_ms < SIGNAL_DEAF_MS);
+    if (!deaf) {
+        float sq = 0.0f;
+        for (int i = 0; i < AUDIO_CAPTURE_16K_FRAME_SAMPLES; i++) sq += (float)frame[i] * (float)frame[i];
+        sq /= (float)AUDIO_CAPTURE_16K_FRAME_SAMPLES;
+        /* -38 dBFS is a voice in any room; -52 dBFS only 12 dB above the quietest. */
+        const bool voice = sq > 170000.0f || (sq > 6800.0f && sig->floor > 0.0f && sq > 16.0f * sig->floor);
+        if (sq > 0.0f && (sig->floor <= 0.0f || sq < sig->floor)) sig->floor = sq;
+        sig->loud = voice ? sig->loud + 1U : 0U;
+        if (sig->loud >= 4U) {
+            audio_signal_stop();
+            sig->over = true;
+            return;
+        }
+    }
+    if (sig->loud == 0U && sig->ms >= SIGNAL_FIRST_MS &&
+        (!sig->tone_ms || sig->ms - sig->tone_ms >= SIGNAL_EVERY_MS)) {
+        sig->tone_ms = sig->ms;
+        audio_signal_tone();
     }
 }
 
@@ -3532,6 +3723,7 @@ static void talk_uplink_task(void *arg)
         uint32_t stalled_ms = 0;
         uint32_t seen_gaps = 0, seen_overflows = 0;
         bool muted = false;
+        signal_t signal = {0};
         while (ok && s_talk_active && s_requested && revision == s_revision) {
             audio_capture_telemetry_t tel = {0};
             esp_err_t err = audio_capture_read_16k(frame,
@@ -3566,6 +3758,7 @@ static void talk_uplink_task(void *arg)
                 kbx_voice_buffer_push(&s_pcm, frame);
             xSemaphoreGive(s_pcm_lock);
             if (!kept) break;
+            signal_frame(&signal, frame);
             if (lvl_frames < 50U) {
                 for (int i = 0; i < AUDIO_CAPTURE_16K_FRAME_SAMPLES; i++) {
                     int v = frame[i] < 0 ? -frame[i] : frame[i];
@@ -3582,6 +3775,7 @@ static void talk_uplink_task(void *arg)
             memset(frame, 0, sizeof(frame));
         }
         (void)audio_capture_stop_16k();
+        if (signal.tone_ms) audio_signal_stop();
         memset(frame, 0, sizeof(frame));
         xSemaphoreTake(s_pcm_lock, portMAX_DELAY);
         uint32_t fifo_dropped = s_pcm.dropped;
@@ -3878,7 +4072,7 @@ bool net_ws_barge_in_cancel(uint32_t mute_epoch, const int16_t *preroll, size_t 
         s_audio_end_sent = false;
         s_uplink_stopped = false;
         s_no_input_deadline_us = esp_timer_get_time() + no_input_us();
-        s_request_deadline_us = esp_timer_get_time() + s_talk_max_us;
+        s_request_deadline_us = esp_timer_get_time() + turn_max_us();
         downlink_reset();
         box_status_set(KBX_HOST_LISTENING);
     }

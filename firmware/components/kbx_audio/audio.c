@@ -1451,6 +1451,46 @@ static void cue_render(bool start)
 }
 
 #define AUDIO_CUE_TIMER_RING_BIT (1U << 8)
+#define AUDIO_CUE_SIGNAL_BIT     (1U << 9)
+
+/* The calling signal while a conversation connects: one 425 Hz tone of 0.4 s,
+ * quieter than a cue. The caller repeats it and decides when it is due; it only
+ * asks where echo cancellation keeps the microphone open, so there is no gate. */
+#define SIGNAL_MS   400
+#define SIGNAL_AMP  3932.0f  /* 0.12 of full scale, before volume */
+static volatile bool s_signal_on;
+
+static void cue_render_signal(void)
+{
+    static int16_t buf[CUE_CHUNK * 2];
+    const int total = (int)(CUE_RATE / 1000U) * SIGNAL_MS, edge = (int)CUE_RATE / 100; /* 10 ms */
+    /* sin(w(n+1)) = 2 cos(w) sin(wn) - sin(w(n-1)): no sinf per sample. */
+    const float w = 6.2831853f * 425.0f / (float)CUE_RATE, k = 2.0f * cosf(w);
+    float now = 0.0f, last = -sinf(w), level = 1.0f;
+    if (s_es8311_status == ESP_OK) {
+        const bool cold = !s_pa_enabled;
+        audio_set_pa(true);
+        memset(buf, 0, sizeof(buf));
+        for (uint32_t ms = 0; cold && ms < CUE_PA_WARM_MS; ms += 10U)
+            (void)speaker_process_and_queue(buf, (size_t)CUE_CHUNK * 2U, pdMS_TO_TICKS(40), true);
+    }
+    for (int pos = 0; pos < total && level > 0.0f; pos += (int)CUE_CHUNK) {
+        const bool stop = !s_signal_on; /* fades within this 10 ms */
+        for (int i = 0; i < (int)CUE_CHUNK; i++) {
+            const int at = pos + i, left = total - at;
+            float env = at < edge ? (float)at / (float)edge : left < edge ? (float)left / (float)edge : 1.0f;
+            if (stop) level -= 1.0f / (float)CUE_CHUNK;
+            if (level < 0.0f) level = 0.0f;
+            const int16_t v = (int16_t)(SIGNAL_AMP * env * level * now);
+            const float next = k * now - last;
+            last = now;
+            now = next;
+            buf[2 * i] = buf[2 * i + 1] = v;
+        }
+        (void)speaker_process_and_queue(buf, (size_t)CUE_CHUNK * 2U, pdMS_TO_TICKS(40), true);
+        if (stop) break;
+    }
+}
 
 static void cue_render_timer_ring(void)
 {
@@ -1506,6 +1546,7 @@ static void cue_task(void *arg)
         if (bits & (1U << AUDIO_CUE_LISTEN_START)) cue_render(true);
         if (bits & (1U << AUDIO_CUE_LISTEN_END)) cue_render(false);
         if (bits & AUDIO_CUE_TIMER_RING_BIT) cue_render_timer_ring();
+        if ((bits & AUDIO_CUE_SIGNAL_BIT) && s_signal_on) cue_render_signal();
     }
 }
 
@@ -1547,6 +1588,18 @@ void audio_cue_play(audio_cue_t cue)
     /* The microphone is gated only once the cue really plays (cue_render):
      * everything captured before - the pre-roll after a hit - passes. */
     xTaskNotify(s_cue_task, 1U << cue, eSetBits);
+}
+
+void audio_signal_tone(void)
+{
+    if (!s_cues_on || !s_cue_task) return;
+    s_signal_on = true;
+    xTaskNotify(s_cue_task, AUDIO_CUE_SIGNAL_BIT, eSetBits);
+}
+
+void audio_signal_stop(void)
+{
+    s_signal_on = false;
 }
 
 bool audio_cues_enabled(void)

@@ -50,8 +50,10 @@ static const char *TAG = "c6_voice";
  * 17 s, with pauses between the spoken parts. */
 #define COMPANION_THINK_MAX_US ((int64_t)60 * 1000000)
 #define COMPANION_REPLY_IDLE_US ((int64_t)30 * 1000000)
-/* A spoken "start the Voice Agent" conversation waits longer for the next sentence. */
-#define CONVERSATION_NO_SPEECH_US ((int64_t)15 * 1000000)
+/* The server ends a conversation: after a goodbye, or when nobody speaks for
+ * 75 s and nobody answers its question within 15 s more (client feature
+ * "goodbye"). This limit is only for a server that never does. */
+#define CONVERSATION_NO_SPEECH_US ((int64_t)100 * 1000000)
 #define AI_SESSIONS_URL "https://api.kombify.io/v1/ai/sessions"
 #define ERROR_SHOW_MS     4000
 /* Conversation mode (S3 net_ws.c): after a reply that expects an answer the
@@ -742,7 +744,7 @@ static void ws_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGI(TAG, "ws dial %d ms (%s)", (int)((esp_timer_get_time() - s_ws_dial_us) / 1000),
                  s_ws_ticket ? "resumed" : "full handshake");
         tls_ticket_save();
-        char start[384];
+        static char start[512];   /* one socket, one task; not on its stack */
         char wake[128] = "";
         if (s_wake_turn && !s_stage && !s_wake_verified && !s_agent_turn)
             snprintf(wake, sizeof(wake), ",\"wake\":{\"phrase\":\"%s\",\"score\":%.2f,\"preroll_ms\":%d%s}",
@@ -756,6 +758,8 @@ static void ws_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
             ",\"front_door\":{\"version\":1,\"routes\":[\"agent\"]}";
         snprintf(start, sizeof(start),
                  "{\"type\":\"start\",\"media_transport\":\"websocket\",\"locale\":\"%s\","
+                 "\"client_features\":[\"goodbye\"],"
+                 "\"device_capabilities\":{\"duplex\":\"half_duplex\"},"
                  "\"activity_detection\":{\"automatic\":true}%s%s}", i18n_speech_locale(), door, wake);
         ESP_LOGI(TAG, "ws connected (heap %u) - start locale=%s", (unsigned)esp_get_free_heap_size(), i18n_speech_locale());
         esp_websocket_client_send_text(s_ws, start, (int)strlen(start), pdMS_TO_TICKS(2000));
@@ -1270,6 +1274,7 @@ static bool run_stage(unsigned stage, bool replay_only)
     uint32_t frames = 0;
     bool silent = false;
     int64_t quiet_start = listen_start; /* the server has heard everything since */
+    int64_t spoke_since = s_conversation ? 0 : listen_start; /* the time limit of one utterance runs from here */
     int64_t blocked_since = 0;          /* the socket takes nothing since (0 = it does) */
     /* No new speech: the rewound frames of a retry, or the rest of an
      * utterance that a tap or the time limit ended. All of it still goes out. */
@@ -1288,7 +1293,13 @@ static bool run_stage(unsigned stage, bool replay_only)
             if (!queued) break; /* everything is sent */
         } else {
             const bool tapped = take_tap();
-            if (tapped || now - listen_start > LISTEN_MAX_US) {
+            if (s_input_heard && !spoke_since) spoke_since = now;
+            if (tapped && s_conversation && stage && !s_input_heard) {
+                ESP_LOGI(TAG, "tap ends the conversation");
+                silent = true; /* nothing was said that could still be answered */
+                break;
+            }
+            if (tapped || (spoke_since && now - spoke_since > LISTEN_MAX_US)) {
                 if (tapped) ESP_LOGI(TAG, "tap ends the utterance");
                 capture_stop();
                 c6_audio_mic_close();
@@ -1341,7 +1352,7 @@ static bool run_stage(unsigned stage, bool replay_only)
     if (silent) {
         /* Silence after a follow-up prompt just ends the conversation. */
         if (!stage) fail(KBX_VOICE_ERR_NONE, 0, "no_speech");
-        else ESP_LOGI(TAG, "follow-up: no speech, conversation ends");
+        else ESP_LOGI(TAG, "follow-up: nothing was said, conversation ends");
         return false;
     }
     if (s_failed || s_ws_closed) return false;

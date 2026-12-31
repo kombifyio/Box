@@ -2,7 +2,7 @@
   "_comment": "Single source of truth for every customer-visible string on the Box display. Edit here, then run `node firmware/i18n/gen.mjs` (add --fonts to regenerate the LVGL font subsets). hi is kept for the record: LVGL cannot shape Devanagari, so the device renders hi as English (see main/i18n.h). Register: de du, es tu, fr vous, zh-Hans 你, ar MSA. Brand and protocol names (Wi-Fi, Bluetooth) stay Latin.",
   "locales": ["en", "de", "es", "fr", "zh-Hans", "ar", "hi"],
   "messages": {
-    "CONVERSATION": {"note":"Top chip while the box keeps listening after an answer","en":"Conversation","de":"Unterhaltung","es":"Conversación","fr":"Conversation","zh-Hans":"对话","ar":"محادثة","hi":"बातचीत"},
+    "CONVERSATION": {"note":"Top chip while a Voice Agent conversation is open; the mode name stays untranslated","en":"Voice Agent","de":"Voice Agent","es":"Voice Agent","fr":"Voice Agent","zh-Hans":"Voice Agent","ar":"Voice Agent","hi":"Voice Agent"},
     "CLOUD_PAIR": {"en":"Connect SpeechKit","de":"SpeechKit verbinden","es":"Conectar SpeechKit","fr":"Connecter SpeechKit","zh-Hans":"连接 SpeechKit","ar":"ربط SpeechKit","hi":"SpeechKit जोड़ें"},
     "CLOUD_CONNECTED": {"en":"Connected","de":"Verbunden","es":"Conectado","fr":"Connecté","zh-Hans":"已连接","ar":"متصل","hi":"जुड़ा हुआ"},
     "CLOUD_SCAN": {"en":"Scan with your phone","de":"Mit dem Handy scannen","es":"Escanea con tu móvil","fr":"Scannez avec le mobile","zh-Hans":"用手机扫描","ar":"امسح بهاتفك","hi":"फ़ोन से स्कैन करें"},

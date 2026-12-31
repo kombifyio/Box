@@ -74,7 +74,10 @@ The server then decides from each final transcript and answers with typed,
 session-bound receipts:
 
 - `conversation_mode` (mode `conversation`): the box listens again after every
-  reply without a wake word, no stage limit, 15 s of silence ends it; mode
+  reply without a wake word, no stage limit. The server ends it (start field
+  `client_features: ["goodbye"]`): after a goodbye, or when nobody speaks for
+  75 s and nobody answers its question within 15 s more. A tap while nothing was
+  said ends it as well, and after 100 s of silence the box does so itself. Mode
   `oneshot` ends the conversation and the usual follow-up rule applies again.
   A tap opens the session in this mode (`front_door.mode`): it starts the Voice
   Agent. A wake word starts Assist: a quick answer with no question after
