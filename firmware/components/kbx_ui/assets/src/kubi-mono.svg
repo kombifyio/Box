@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="280" height="246" viewBox="0 0 280 246">
+  <title>Kubi listening · reflective display</title>
+  <!-- From the listening portrait. Keep the cheeks, fur and headphones paper-white. -->
+  <g fill="#fff" stroke="#000" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M56 77C36 77 5 103 7 135Q8 148 25 169L36 190Q42 198 65 169
+             M224 77C244 77 275 103 273 135Q272 148 255 169L244 190Q238 198 215 169"/>
+    <path d="M36 116C36 -18 244 -18 244 116"/>
+    <path d="M49 116C49 1 231 1 231 116"/>
+    <path d="M53 127Q49 56 117 37Q140 29 136 12Q151 16 153 29L170 23L163 37
+             Q227 48 227 126Q234 161 207 187Q179 212 140 212Q101 212 73 187Q46 161 53 127Z"/>
+    <path d="M62 102Q40 95 35 116Q28 137 40 158Q46 169 62 163Q53 130 62 102Z
+             M218 102Q240 95 245 116Q252 137 240 158Q234 169 218 163Q227 130 218 102Z"/>
+    <path d="M60 100Q49 132 60 163M220 100Q231 132 220 163" fill="none"/>
+    <path d="M83 94Q90 83 105 82M175 82Q190 83 197 94" fill="none" stroke-width="5.6"/>
+    <g fill="#000" stroke="none">
+      <ellipse cx="101" cy="122" rx="14" ry="17"/>
+      <ellipse cx="179" cy="122" rx="14" ry="17"/>
+      <path d="M121 151C121 137 159 137 159 151C159 158 145 167 140 167C135 167 121 158 121 151Z"/>
+    </g>
+    <g stroke="none">
+      <circle cx="97" cy="116" r="5.5"/>
+      <circle cx="175" cy="116" r="5.5"/>
+    </g>
+    <path fill="none" d="M140 165V173Q119 187 107 168M140 173Q161 187 173 168" stroke-width="6"/>
+    <path fill="none" d="M234 161Q230 171 199 173"/>
+    <rect x="181" y="167" width="22" height="13" rx="6" fill="#000" transform="rotate(-16 192 173)"/>
+    <path d="M40 220C45 182 103 174 108 220Q111 241 90 239H56Q37 237 40 220Z
+             M240 220C235 182 177 174 172 220Q169 241 190 239H224Q243 237 240 220Z"/>
+    <path d="M61 236Q58 228 62 220M86 236Q89 228 85 220M219 236Q222 228 218 220M194 236Q191 228 195 220" stroke-width="5.3"/>
+  </g>
+</svg>

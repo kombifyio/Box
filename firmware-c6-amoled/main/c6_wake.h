@@ -4,8 +4,9 @@
  * The S3 Box's microWakeWord engine (firmware/main/wakeword_mww.cc) with the
  * same models: Kombify, Hey Kombify, Hey Kubi (kombify-trained) and the stock
  * Hey Jarvis. While the box is idle and paired, a task reads the microphone
- * and feeds the model; a hit starts a voice turn exactly like a tap. During a
- * turn (or any other microphone user) the engine is unloaded so the TLS
+ * and feeds one shared frontend. The primary phrase starts Kubi Assist,
+ * the optional second phrase requests a conversation. During a turn or an
+ * account sync the engine is unloaded so the TLS
  * handshakes keep their RAM, and it is rebuilt afterwards.
  */
 #pragma once
@@ -27,6 +28,12 @@ esp_err_t c6_wake_init(void);
 /* Selected phrase (persisted); C6_WAKE_OFF disables the engine. */
 void c6_wake_set_phrase(c6_wake_phrase_t phrase);
 c6_wake_phrase_t c6_wake_phrase(void);
+/* Keep both choices while detection is off. Only an explicit enable arms it. */
+c6_wake_phrase_t c6_wake_selected(void);
+c6_wake_phrase_t c6_wake_secondary(void);
+/* Number of models ready at the last load. Stable while parked for check-in. */
+unsigned c6_wake_ready_slots(void);
+esp_err_t c6_wake_configure(bool enabled, int primary, int secondary);
 const char *c6_wake_phrase_name(c6_wake_phrase_t phrase);
 /* Release the microphone and the model RAM; blocks until the task parked.
  * Pauses nest; each pause needs one resume. */

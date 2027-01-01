@@ -37,6 +37,7 @@
 #include "touch.h"
 #include "ui.h"
 #include "wakeword.h"
+#include "wake_pair.h"
 
 static const char *TAG = "kbx_buttons";
 
@@ -120,7 +121,12 @@ static void boot_wake_cycle(void)
     if (!st.enabled) {
         changed = wakeword_set_enabled(true) == ESP_OK;
     } else if (n > 1) {
-        changed = wakeword_set_phrase((cur + 1) % n) == ESP_OK;
+        for (int step = 1; step < n; step++) {
+            const int next = (cur + step) % n;
+            if (!pair_primary_allowed(next)) continue;
+            changed = wakeword_set_phrase(next) == ESP_OK;
+            break;
+        }
     }
     if (changed) device_config_note_local_change();
     ui_notify_wake_phrase();

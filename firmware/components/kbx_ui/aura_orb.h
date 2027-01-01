@@ -57,6 +57,8 @@ void aura_orb_set_hidden(bool hidden);
 /* Reply overlay (ui_theme.h KBX_REPLY_SCRIM_PCT): scrim the orb while a
  * sentence is drawn in front of it. Fades over KBX_STATE_FADE_MS. */
 void aura_orb_set_backdrop(bool on);
+/* Kubi replaces the centre mark while Assist is on screen. */
+void aura_orb_set_assist(bool assist);
 
 /* A d x d image of the kombify mark in its idle look (desaturated and dimmed
  * per ui_theme.h), for use outside the orb (RLCD home screen). Placement is

@@ -38,10 +38,11 @@ the volume once no second press followed within 350 ms; while the volume pill
 shows, further taps step at once and never count as a double-tap. A wake
 phrase chosen on the device is saved and synced to the account like the choice
 in the settings of a touch board, so the Studio voice settings show it too.
-Without touch there is no settings sheet, so the idle screen names the active
-wake phrase in one line (`Wake word "Hey Kubi"`, no line while it is off): below
-the room display in the classic design, under the mark in the watch design.
-After a double-tap the pill names the new phrase for 2 s.
+Without touch there is no settings sheet. The idle line names both active
+wake words below the room display in the classic design and under the mark
+in the watch design. When wake detection is off the line disappears. A
+double-tap cycles the primary phrase among compatible choices and keeps
+the conversation word available. The pill names the new phrase for 2 s.
 
 The display renders the UI 2 theme in RGB565 and converts it to 1 bit:
 inverted luminance (dark ground = paper) with a narrow Bayer band, so text
@@ -147,7 +148,14 @@ Display; `KBX design classic|watch` on the console):
   the face. On a round panel the time stands larger above the mark; on a
   rectangular one the secondary information sits in two rims: date, time,
   Wi-Fi and battery (where a gauge exists) on top, the state pill or the room
-  climate below. On the RLCD the rims are solid ink.
+  climate below. On the RLCD the rims are solid ink except for the paper
+  footer during Assist.
+
+On the round colour screen, Kubi replaces the rosette for Assist and stays
+large above the transcript. On the reflective screen an 80 × 70 px line
+drawing leaves the full text width for a status, request or answer in up to
+28 px type. The display turns light pixels into ink, so this drawing uses a
+binary alpha mask for the contours and eyes. Voice Agent keeps its rosette.
 
 The screen is built once at start (`kbx_design_init`, `display_design.c`); a
 change is stored in NVS and the box restarts into it as soon as it has been out
@@ -180,9 +188,11 @@ compiler or mise (the workspace's local loop `speechkit-box-screens`).
 ## Settings on the device
 
 Boards with touch open the settings with a pull from the top edge. It is one flat
-list (`ui_settings.c`, rows drawn by `ui_list.c`, which the C6 shares): volume,
-brightness, microphone, child lock, wake word, sensitivity, voice, keep listening,
-follow-ups, sounds, language, design, Wi-Fi, account and updates. A setting with
+list (`ui_settings.c`, rows drawn by `ui_list.c`, which the C6 shares). The
+voice rows include the wake switch, Kubi Assist phrase (Hey Kubi), Voice
+Agent phrase (kombify or off), sensitivity, voice, keep listening, follow-ups,
+action confirmation and listening cues. A stored wake switch takes precedence
+over the phrase defaults. The switch starts off on a fresh S3. A setting with
 several values opens a page with its choices. The sheet closes with a tap on its
 head, a swipe back, a stroke up from the bottom edge, when a voice turn starts and
 after 60 s without a touch. The rows exist only while the sheet is open.

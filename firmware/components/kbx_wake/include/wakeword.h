@@ -1,8 +1,7 @@
 /*
- * kombify box - local wake word: ESP-SR WakeNet9 phrases ("Hi ESP" default)
- * and microWakeWord phrases ("Kombify", "Hey Kombify", "Hey Kubi",
- * "Hey Jarvis"); one engine runs at a time, with up to two concurrent
- * microWakeWord models sharing one audio frontend.
+ * kombify box - local wake words. With PSRAM the factory pair is Hey Kubi
+ * for Assist and kombify for conversation. Two microWakeWord models share
+ * one audio frontend. An ESP-SR WakeNet9 phrase runs alone.
  *
  * The detector is a passive reader of the existing microphone broker
  * (audio_observer_*). Audio never leaves the device until the phrase fires;
@@ -40,12 +39,17 @@
 extern "C" {
 #endif
 
-/* Default phrase; the selected one is wakeword_phrase_text(wakeword_get_phrase()). */
+/* Get the selected phrase with wakeword_phrase_text(wakeword_get_phrase()). */
+#if CONFIG_SPIRAM
+#define WAKEWORD_PHRASE "Hey Kubi"
+#else
 #define WAKEWORD_PHRASE "Hi ESP"
+#endif
 
 typedef struct {
     bool enabled;        /* owner setting (NVS), default off */
     bool ready;          /* model loaded, detector running */
+    bool shortcut_ready; /* second model loaded beside the primary */
     bool listening;      /* currently observing the microphone */
     bool test_mode;      /* hits are counted only (qualification) */
     esp_err_t error;     /* last load/run error, ESP_OK when fine */
@@ -106,6 +110,7 @@ esp_err_t wakeword_set_phrase_id(const char *id);
 /* Secondary microWakeWord phrase (e.g. bound via wake.shortcuts or
  * KBX wake phrase2 <id|off>), persisted. -1 when off. Runs concurrently on the
  * shared frontend whenever the primary phrase is also microWakeWord. */
+bool wakeword_can_pair(int index);
 int wakeword_get_secondary_phrase(void);
 esp_err_t wakeword_set_secondary_phrase(int index);
 esp_err_t wakeword_set_secondary_phrase_id(const char *id);

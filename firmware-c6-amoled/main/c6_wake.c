@@ -39,9 +39,9 @@ typedef struct {
 /* Arena sizes, windows and cutoffs are the manifests' values, which the build
  * writes into kbx_mww_manifest.h (models-lock.cmake), as on the S3 Box. */
 static const phrase_t K[C6_WAKE_COUNT] = {
-    [C6_WAKE_KOMBIFY] = { "kombify", "Kombify", kbx_mww_kombify_start, kbx_mww_kombify_end, KBX_MWW_KOMBIFY_ARENA,
+    [C6_WAKE_KOMBIFY] = { "kombify", "kombify", kbx_mww_kombify_start, kbx_mww_kombify_end, KBX_MWW_KOMBIFY_ARENA,
                           KBX_MWW_KOMBIFY_WINDOW, KBX_MWW_KOMBIFY_CUTOFF, 0.65f },
-    [C6_WAKE_HEY_KOMBIFY] = { "hey_kombify", "Hey Kombify", kbx_mww_hey_kombify_start, kbx_mww_hey_kombify_end,
+    [C6_WAKE_HEY_KOMBIFY] = { "hey_kombify", "Hey kombify", kbx_mww_hey_kombify_start, kbx_mww_hey_kombify_end,
                               KBX_MWW_HEY_KOMBIFY_ARENA, KBX_MWW_HEY_KOMBIFY_WINDOW, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.65f },
     [C6_WAKE_HEY_KUBI] = { "hey_kubi", "Hey Kubi", kbx_mww_hey_kubi_start, kbx_mww_hey_kubi_end, KBX_MWW_HEY_KUBI_ARENA,
                            KBX_MWW_HEY_KUBI_WINDOW, KBX_MWW_HEY_KUBI_CUTOFF, 0.62f },
@@ -50,10 +50,8 @@ static const phrase_t K[C6_WAKE_COUNT] = {
 };
 
 #define FRAME 320                     /* 20 ms at 16 kHz */
-/* Hey Jarvis until the kombify models recognise real voices: on-device and
- * PC scoring (2026-10-22) showed the own models reacting to their training
- * TTS only, while the stock model triggers on unseen voices. */
-#define DEFAULT_PHRASE C6_WAKE_HEY_JARVIS
+#define DEFAULT_PHRASE C6_WAKE_HEY_KUBI
+#define DEFAULT_SECONDARY C6_WAKE_KOMBIFY
 #define RETRY_US ((int64_t)30 * 1000 * 1000)
 /* At most this many low-cutoff candidates per hour; beyond it the engine
  * falls back to the manifest cutoff until the hour has passed. */
@@ -61,10 +59,19 @@ static const phrase_t K[C6_WAKE_COUNT] = {
 #define HOUR_US ((int64_t)3600 * 1000 * 1000)
 
 static volatile int s_phrase = DEFAULT_PHRASE;
+static volatile int s_selected = DEFAULT_PHRASE;
+static volatile int s_secondary = DEFAULT_SECONDARY;
+/* Slot identities belong to the loaded engine. A settings change cannot
+ * reinterpret a hit or index the phrase table with OFF during a reload. */
+static int s_primary_slot;
+static volatile int s_secondary_slot = C6_WAKE_OFF;
 static volatile int s_pause;
 static volatile bool s_parked = true;
 static volatile bool s_reload;
 static volatile bool s_listening;
+/* Edge sync always parks the microphone to make room for TLS. Report the
+ * last model load for this configuration, not that intentional pause. */
+static volatile unsigned s_ready_slots;
 static mww_t *s_mww;
 static bool s_mic;                    /* this task opened the microphone */
 static int64_t s_retry_us;
@@ -77,10 +84,10 @@ static float s_cand_override, s_manifest_override;   /* 0 = the phrase table */
 static int64_t s_window_us;
 static uint32_t s_window_candidates;
 
-static float cutoff_now(void)
+static float cutoff_for(int phrase)
 {
-    if (s_low_cutoff) return s_cand_override > 0 ? s_cand_override : K[s_phrase].candidate;
-    return s_manifest_override > 0 ? s_manifest_override : K[s_phrase].cutoff;
+    if (s_low_cutoff) return s_cand_override > 0 ? s_cand_override : K[phrase].candidate;
+    return s_manifest_override > 0 ? s_manifest_override : K[phrase].cutoff;
 }
 
 /* Low cutoff only where the server checks candidates and the hourly budget
@@ -95,9 +102,10 @@ static void apply_cutoff(void)
     bool low = c6_voice_server_verifies() && s_window_candidates < CANDIDATES_PER_HOUR;
     if (low != s_low_cutoff || !s_mww) {
         s_low_cutoff = low;
-        float cutoff = cutoff_now();
-        if (s_mww) mww_set_cutoff(s_mww, cutoff);
-        ESP_LOGI(TAG, "%s cutoff %.3f (%s)", K[s_phrase].name, (double)cutoff, low ? "server verifies" : "local only");
+        float cutoff = cutoff_for(s_primary_slot);
+        mww_set_cutoff_slot(s_mww, 0, cutoff);
+        if (s_secondary_slot >= 0) mww_set_cutoff_slot(s_mww, 1, cutoff_for(s_secondary_slot));
+        ESP_LOGI(TAG, "%s cutoff %.3f (%s)", K[s_primary_slot].name, (double)cutoff, low ? "server verifies" : "local only");
     }
 }
 
@@ -121,24 +129,53 @@ static void park(void)
         mww_destroy(s_mww);
         s_mww = NULL;
     }
+    s_secondary_slot = C6_WAKE_OFF;
     s_reload = false;
     s_parked = true;
 }
 
 static bool load(void)
 {
-    const phrase_t *p = &K[s_phrase];
+    const int primary = s_phrase, secondary = s_secondary;
+    if (primary < 0 || primary >= C6_WAKE_COUNT || s_reload) return false;
+    s_primary_slot = primary;
+    const phrase_t *p = &K[primary];
     mww_model_t md = { .model = p->start, .model_size = (size_t)(p->end - p->start), .arena_size = p->arena,
                        .window = p->window };
     size_t before = esp_get_free_heap_size();
     int64_t t0 = esp_timer_get_time();
     esp_err_t err = mww_create(&md, s_manifest_override > 0 ? s_manifest_override : p->cutoff, &s_mww);
     if (err != ESP_OK) {
+        s_ready_slots = 0;
         ESP_LOGW(TAG, "%s: engine not built (%s, heap %u, largest %u); retry in 30 s", p->name, esp_err_to_name(err),
                  (unsigned)esp_get_free_heap_size(), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         s_retry_us = esp_timer_get_time() + RETRY_US;
         return false;
     }
+    /* Reserve the microphone buffers before the optional second arena. On
+     * this board both use internal RAM. Keep Assist if only one model fits. */
+    if (!wanted()) return false;
+    if (c6_audio_mic_open() != ESP_OK) {
+        s_ready_slots = 0;
+        s_retry_us = esp_timer_get_time() + 100000;
+        return false;
+    }
+    s_mic = true;
+    if (secondary >= 0 && secondary != primary) {
+        const phrase_t *second = &K[secondary];
+        const mww_model_t md2 = { .model = second->start, .model_size = (size_t)(second->end - second->start),
+                                  .arena_size = second->arena, .window = second->window };
+        int slot = -1;
+        err = mww_add_model(s_mww, &md2, second->cutoff, &slot);
+        if (err == ESP_OK && slot == 1) {
+            s_secondary_slot = secondary;
+            ESP_LOGI(TAG, "conversation wake ready: %s", second->name);
+        } else {
+            ESP_LOGW(TAG, "conversation wake unavailable: %s (%s), keeping Assist", second->name, esp_err_to_name(err));
+        }
+    }
+    if (s_reload || primary != s_phrase || secondary != s_secondary) return false;
+    s_ready_slots = s_secondary_slot >= 0 ? 2 : 1;
     ESP_LOGI(TAG, "%s ready in %d ms: arena %u/%u B, engine %u B, heap %u", p->name,
              (int)((esp_timer_get_time() - t0) / 1000), (unsigned)mww_arena_used(s_mww),
              (unsigned)mww_arena_size(s_mww), (unsigned)(before - esp_get_free_heap_size()),
@@ -165,16 +202,15 @@ static void wake_task(void *arg)
                 park();
                 continue;
             }
+            mww_reset(s_mww);
             s_low_cutoff = !c6_voice_server_verifies();  /* force apply_cutoff to set it */
         }
         apply_cutoff();
         if (!s_mic) {
-            if (c6_audio_mic_open() != ESP_OK) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                continue;
-            }
-            s_mic = true;
-            mww_reset(s_mww);
+            /* The previous hit handed off the microphone, even if the
+             * voice task has already finished by the next iteration. */
+            park();
+            continue;
         }
         s_listening = true;
         if (c6_audio_mic_read(s_pcm, FRAME) != ESP_OK) {
@@ -191,9 +227,10 @@ static void wake_task(void *arg)
             if (got < sizeof(s_pcm)) memset((uint8_t *)s_pcm + got, 0, sizeof(s_pcm) - got);
         }
         c6_voice_preroll_push(s_pcm);
-        bool hit = false;
+        int hit = -1;
+        float mean = 0;
         int64_t t0 = esp_timer_get_time();
-        int invokes = mww_feed(s_mww, s_pcm, FRAME, &hit);
+        int invokes = mww_feed_multi(s_mww, s_pcm, FRAME, &hit, &mean);
         uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
         if (invokes > 0) {
             float p = mww_last_probability(s_mww);
@@ -202,11 +239,12 @@ static void wake_task(void *arg)
             s_total_us += us;
             if (us > s_max_us) s_max_us = us;
         }
-        if (hit) {
+        if (hit >= 0 && wanted()) {
+            const int phrase = hit == 1 ? s_secondary_slot : s_primary_slot;
+            if (phrase < 0) continue;
             s_hits++;
             if (s_low_cutoff) s_window_candidates++;
-            float mean = mww_hit_mean(s_mww);
-            ESP_LOGI(TAG, "wake word \"%s\" (mean %.3f, %s)", K[s_phrase].name, mean,
+            ESP_LOGI(TAG, "wake word \"%s\" (mean %.3f, %s)", K[phrase].name, mean,
                      s_low_cutoff ? "candidate for the server" : "local cutoff");
             /* Hand the open microphone straight to the turn's capture so
              * the words right after the phrase are kept. Whenever the server
@@ -214,7 +252,7 @@ static void wake_task(void *arg)
              * wake_verified arrives so false ambient triggers never chime. */
             s_mic = false;
             s_listening = false;
-            c6_voice_wake(K[s_phrase].id, mean, s_low_cutoff);
+            c6_voice_wake(K[phrase].id, mean, s_low_cutoff, hit == 1);
         }
     }
 }
@@ -225,6 +263,10 @@ static void load_phrase(void)
     if (nvs_open("c6_wake", NVS_READONLY, &h) != ESP_OK) return;
     int8_t v = DEFAULT_PHRASE;
     if (nvs_get_i8(h, "phrase", &v) == ESP_OK && v >= C6_WAKE_OFF && v < C6_WAKE_COUNT) s_phrase = v;
+    if (s_phrase >= 0) s_selected = s_phrase;
+    else if (nvs_get_i8(h, "selected", &v) == ESP_OK && v >= 0 && v < C6_WAKE_COUNT) s_selected = v;
+    if (nvs_get_i8(h, "second", &v) == ESP_OK && v >= C6_WAKE_OFF && v < C6_WAKE_COUNT) s_secondary = v;
+    if (s_secondary == s_selected) s_secondary = C6_WAKE_OFF;
     nvs_close(h);
 }
 
@@ -285,19 +327,39 @@ esp_err_t c6_wake_init(void)
     return xTaskCreate(wake_task, "c6_wake", 8192, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-void c6_wake_set_phrase(c6_wake_phrase_t phrase)
+esp_err_t c6_wake_configure(bool enabled, int primary, int secondary)
 {
-    if (phrase < C6_WAKE_OFF || phrase >= C6_WAKE_COUNT) return;
-    s_phrase = phrase;
+    if (primary < 0 || primary >= C6_WAKE_COUNT || secondary < C6_WAKE_OFF ||
+        secondary >= C6_WAKE_COUNT || primary == secondary) return ESP_ERR_INVALID_ARG;
+    int active = enabled ? primary : C6_WAKE_OFF;
+    if (active == s_phrase && primary == s_selected && secondary == s_secondary) return ESP_OK;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("c6_wake", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_i8(h, "phrase", (int8_t)active);
+    if (err == ESP_OK) err = nvs_set_i8(h, "selected", (int8_t)primary);
+    if (err == ESP_OK) err = nvs_set_i8(h, "second", (int8_t)secondary);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return err;
+    s_selected = primary;
+    s_secondary = secondary;
+    s_phrase = active;
+    s_ready_slots = 0;
     s_reload = true;
     s_retry_us = 0;
-    nvs_handle_t h;
-    if (nvs_open("c6_wake", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_i8(h, "phrase", (int8_t)phrase);
-        nvs_commit(h);
-        nvs_close(h);
-    }
+    return ESP_OK;
 }
+
+void c6_wake_set_phrase(c6_wake_phrase_t phrase)
+{
+    const int primary = phrase == C6_WAKE_OFF ? s_selected : (int)phrase;
+    (void)c6_wake_configure(phrase != C6_WAKE_OFF, primary, primary == s_secondary ? C6_WAKE_OFF : s_secondary);
+}
+
+c6_wake_phrase_t c6_wake_selected(void) { return (c6_wake_phrase_t)s_selected; }
+c6_wake_phrase_t c6_wake_secondary(void) { return (c6_wake_phrase_t)s_secondary; }
+unsigned c6_wake_ready_slots(void) { return s_phrase < 0 || s_reload ? 0 : s_ready_slots; }
 
 c6_wake_phrase_t c6_wake_phrase(void)
 {
@@ -332,13 +394,14 @@ bool c6_wake_listening(void)
 
 void c6_wake_log_status(void)
 {
+    const int phrase = s_phrase;
     ESP_LOGI(TAG, "wake: phrase=%s listening=%d paused=%d hits=%u invokes=%u avg=%u us max=%u us max_p=%.3f "
              "cutoff=%.3f candidate=%.3f active=%.3f (%s) candidates_this_hour=%u",
-             s_phrase >= 0 ? K[s_phrase].id : "off", s_listening, s_pause, (unsigned)s_hits, (unsigned)s_invokes,
+             phrase >= 0 ? K[phrase].id : "off", s_listening, s_pause, (unsigned)s_hits, (unsigned)s_invokes,
              s_invokes ? (unsigned)(s_total_us / s_invokes) : 0, (unsigned)s_max_us,
-             s_max_p, s_phrase >= 0 ? (double)(s_manifest_override > 0 ? s_manifest_override : K[s_phrase].cutoff) : 0.0,
-             s_phrase >= 0 ? (double)(s_cand_override > 0 ? s_cand_override : K[s_phrase].candidate) : 0.0,
-             s_phrase >= 0 ? (double)cutoff_now() : 0.0, s_low_cutoff ? "candidate" : "manifest",
+             s_max_p, phrase >= 0 ? (double)(s_manifest_override > 0 ? s_manifest_override : K[phrase].cutoff) : 0.0,
+             phrase >= 0 ? (double)(s_cand_override > 0 ? s_cand_override : K[phrase].candidate) : 0.0,
+             phrase >= 0 ? (double)cutoff_for(phrase) : 0.0, s_low_cutoff ? "candidate" : "manifest",
              (unsigned)s_window_candidates);
     s_max_p = 0;
 }

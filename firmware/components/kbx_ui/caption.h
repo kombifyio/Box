@@ -30,3 +30,6 @@ void kbx_caption_wrap(char *text, size_t size, const lv_font_t *font, int width)
  * Returns how many of the dropped ones were letters of a script other than
  * Latin; signs and emoji do not count. */
 int kbx_caption_sanitize(char *text, const lv_font_t *font);
+
+/* Fit a sentence at a word boundary. Leave four spare bytes for the ellipsis. */
+void kbx_caption_fit_h(char *text, const lv_font_t *font, int width, int avail_h, int max_lines);

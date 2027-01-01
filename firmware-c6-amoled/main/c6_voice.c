@@ -27,6 +27,7 @@
 #include "c6_sd.h"
 #include "c6_wake.h"
 #include "cloud_auth.h"
+#include "assist_confirmation.h"
 #include "i18n.h"
 #include "net_wifi.h"
 #include "session_url.h"
@@ -126,6 +127,9 @@ static volatile uint32_t s_capture_drops;
 static c6_adpcm_t s_enc, s_dec;
 static uint8_t s_adpcm[ADPCM_FRAME];
 static volatile bool s_wake_turn;
+static volatile bool s_wake_conversation;  /* initial intent, never permission to keep listening */
+static bool s_mode_requested;              /* one mode request per registered socket */
+static char s_mode_request_id[24];
 /* A candidate below the phrase's own cutoff: the device records, but the
  * display stays idle until the server found the phrase or the person taps. */
 static volatile bool s_wake_silent, s_wake_tapped;
@@ -543,7 +547,7 @@ static esp_err_t mint_session(const char *fields)
     return ESP_OK;
 }
 
-/* The Companion session of a route switch: one Assist history, then the
+/* The Companion session of a wake or route switch: one Assist history, then the
  * registered kombify-agent session bound to it (S3 net_ws.c, agent route).
  * Keeps a stable Idempotency-Key across retries of the history POST and reuses
  * s_companion_history once created, so held-limit retries only retry
@@ -613,6 +617,20 @@ static void send_text(const char *text)
         esp_websocket_client_send_text(s_ws, text, (int)strlen(text), pdMS_TO_TICKS(1000));
 }
 
+/* A verifying socket needs the pre-roll first. Only the server's actual
+ * listening state can start a mode request. A rejection or missing receipt
+ * leaves this a single answer without replaying the utterance. */
+static void request_wake_conversation(void)
+{
+    if (!s_wake_turn || !s_wake_conversation || !s_agent_turn || s_mode_requested || s_wake_rejected) return;
+    s_mode_requested = true;
+    snprintf(s_mode_request_id, sizeof(s_mode_request_id), "c6-%08x%08x", (unsigned)esp_random(), (unsigned)esp_random());
+    char frame[128];
+    int n = snprintf(frame, sizeof(frame), "{\"type\":\"conversation_mode\",\"version\":1,"
+                     "\"mode\":\"conversation\",\"request_id\":\"%s\"}", s_mode_request_id);
+    if (n > 0 && (size_t)n < sizeof(frame)) send_text(frame);
+}
+
 static void handle_text(const char *buf, size_t length)
 {
     cJSON *root = cJSON_ParseWithLength(buf, length);
@@ -631,9 +649,15 @@ static void handle_text(const char *buf, size_t length)
      * hands the turn to the Companion. */
     kbx_voice_control_t control;
     if (kbx_voice_control(root, s_sid, &control)) {
-        if (control.accepted) {
+        bool requested = s_mode_request_id[0] && !strcmp(control.request_id, s_mode_request_id);
+        if (control.accepted && (!s_mode_request_id[0] || requested)) {
             s_conversation = control.mode == KBX_VOICE_MODE_CONVERSATION;
+            if (s_wake_turn) s_wake_conversation = s_conversation;
             ESP_LOGI(TAG, "authenticated conversation mode=%s", s_conversation ? "conversation" : "one-shot");
+        }
+        if (requested) {
+            s_mode_request_id[0] = 0;
+            if (!control.accepted) s_wake_conversation = false;
         }
     } else if (!s_agent_turn) {
         kbx_voice_route_switch_t sw;
@@ -677,10 +701,18 @@ static void handle_text(const char *buf, size_t length)
     } else if (!strcmp(type, "state") && cJSON_IsString(js) && !strcmp(js->valuestring, "listening")) {
         s_listening = true;
         s_turn_listened = true;
+        request_wake_conversation();
         s_wake_silent = false;   /* a server without the check listens at once */
     } else if (!strcmp(type, "error")) {
         const cJSON *jc = cJSON_GetObjectItemCaseSensitive(root, "code");
         const char *code = cJSON_IsString(jc) ? jc->valuestring : "server_error";
+        if (s_mode_request_id[0] && !strncmp(code, "conversation_control_", 21)) {
+            s_mode_request_id[0] = 0;
+            s_wake_conversation = false;
+            ESP_LOGW(TAG, "conversation not confirmed (%s), keeping this turn", code);
+            cJSON_Delete(root);
+            return;
+        }
         const cJSON *jk = cJSON_GetObjectItemCaseSensitive(root, "class");
         kbx_voice_error_t served;
         kbx_voice_error_set_served(&served, code, cJSON_IsString(jk) ? jk->valuestring : NULL);
@@ -746,7 +778,9 @@ static void ws_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
         tls_ticket_save();
         static char start[512];   /* one socket, one task; not on its stack */
         char wake[128] = "";
-        if (s_wake_turn && !s_stage && !s_wake_verified && !s_agent_turn)
+        s_mode_requested = false;
+        s_mode_request_id[0] = 0;
+        if (s_wake_turn && !s_stage && !s_wake_verified && !s_switch_shown)
             snprintf(wake, sizeof(wake), ",\"wake\":{\"phrase\":\"%s\",\"score\":%.2f,\"preroll_ms\":%d%s}",
                      s_wake_phrase, (double)s_wake_score, PREROLL_FRAMES * 20,
                      s_wake_silent ? ",\"silent\":true" : "");
@@ -756,13 +790,24 @@ static void ws_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
         const char *door = s_agent_turn ? ",\"conversation_control\":{\"version\":1,\"mode\":\"oneshot\"}" :
             s_conversation ? ",\"front_door\":{\"version\":1,\"routes\":[\"agent\"],\"mode\":\"conversation\"}" :
             ",\"front_door\":{\"version\":1,\"routes\":[\"agent\"]}";
-        snprintf(start, sizeof(start),
+        char intent[72] = "";
+        if (s_agent_turn && s_wake_turn) {
+            if (s_wake_conversation) strlcpy(intent, ",\"intent\":\"conversation\"", sizeof(intent));
+            else snprintf(intent, sizeof(intent), ",\"intent\":\"assist\",\"assist_confirmation\":\"%s\"",
+                          kbx_confirmation_id(kbx_confirmation_get()));
+        }
+        int n = snprintf(start, sizeof(start),
                  "{\"type\":\"start\",\"media_transport\":\"websocket\",\"locale\":\"%s\","
                  "\"client_features\":[\"goodbye\"],"
                  "\"device_capabilities\":{\"duplex\":\"half_duplex\"},"
-                 "\"activity_detection\":{\"automatic\":true}%s%s}", i18n_speech_locale(), door, wake);
+                 "\"activity_detection\":{\"automatic\":true}%s%s%s}", i18n_speech_locale(), door, intent, wake);
+        if (n < 0 || (size_t)n >= sizeof(start)) {
+            fail(KBX_VOICE_ERR_UNKNOWN, 0, "start_frame_too_large");
+            break;
+        }
         ESP_LOGI(TAG, "ws connected (heap %u) - start locale=%s", (unsigned)esp_get_free_heap_size(), i18n_speech_locale());
-        esp_websocket_client_send_text(s_ws, start, (int)strlen(start), pdMS_TO_TICKS(2000));
+        if (esp_websocket_client_send_text(s_ws, start, n, pdMS_TO_TICKS(2000)) != n)
+            fail(KBX_VOICE_ERR_SERVICE, 0, "start_frame_failed");
         break;
     }
     case WEBSOCKET_EVENT_DATA:
@@ -1442,6 +1487,7 @@ static bool connect_session_held(bool companion, int64_t held_deadline, unsigned
         s_last_opcode = 0;
         kbx_voice_text_reset(&s_text);
         int64_t attempt_t0 = esp_timer_get_time();
+        if (companion && s_wake_turn) s_conversation = false;
         esp_err_t mint_err = companion ? mint_companion() : mint_session("");
         bool ok = mint_err == ESP_OK && !cancelled() &&
             ws_dial() == ESP_OK && wait_listening(attempt_t0, held_deadline);
@@ -1536,10 +1582,10 @@ static bool run_companion(void)
 static void run_turn(void)
 {
     reset_turn_state();
-    /* A tap opens the Voice Agent: the box listens again after every reply
-     * until the person ends it, stays silent or taps. A wake word opens
-     * Assist: assist.max_followups bounds only autonomous follow-ups and never
-     * cuts off a stage in which the person spoke (D-2026-12-09-02 rule 2). */
+    /* Wake turns use the registered Companion, including home utilities.
+     * A tap keeps its front-door conversation. Wake continuations require
+     * an accepted mode receipt for the active socket. */
+    s_agent_turn = s_wake_turn;
     s_conversation = !s_wake_turn;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_caption[0] = 0;
@@ -1570,7 +1616,7 @@ static void run_turn(void)
     capture_start(s_wake_turn);
     const int64_t turn_held_deadline = t0 + HELD_TURN_MAX_US;
     unsigned stage0_attempt = 0;
-    if (!connect_session_held(false, turn_held_deadline, &stage0_attempt)) goto done;
+    if (!connect_session_held(s_agent_turn, turn_held_deadline, &stage0_attempt)) goto done;
     size_t backlog = fifo_queued_frames();
     ESP_LOGI(TAG, "listening after %d ms, %u ms of speech buffered (%u frames dropped)",
              (int)((esp_timer_get_time() - t0) / 1000), (unsigned)(backlog * 20U), (unsigned)s_capture_drops);
@@ -1829,7 +1875,7 @@ bool c6_voice_wake_checking(void)
     return s_wake_silent;
 }
 
-void c6_voice_wake(const char *phrase, float score, bool silent)
+void c6_voice_wake(const char *phrase, float score, bool silent, bool conversation)
 {
     if (!s_task) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -1837,6 +1883,7 @@ void c6_voice_wake(const char *phrase, float score, bool silent)
         strlcpy(s_wake_phrase, phrase ? phrase : "", sizeof(s_wake_phrase));
         s_wake_score = score;
         s_wake_t0_us = esp_timer_get_time();
+        s_wake_conversation = conversation;
         s_wake_turn = true;
         s_wake_silent = silent;
         s_wake_tapped = false;
@@ -1874,7 +1921,7 @@ c6_voice_state_t c6_voice_state(void)
 
 bool c6_voice_companion(void)
 {
-    return s_switch_shown && s_state != C6_VOICE_IDLE;
+    return s_state != C6_VOICE_IDLE && (!s_wake_turn || s_wake_conversation || s_switch_shown || s_conversation);
 }
 
 /* Test console (KBX frontdoor ...): a receipt for the running session through

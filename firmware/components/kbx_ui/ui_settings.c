@@ -21,6 +21,7 @@
 #include "freertos/idf_additions.h"
 #include "nvs.h"
 
+#include "assist_confirmation.h"
 #include "audio.h"
 #include "cloud_auth.h"
 #include "device_config.h"
@@ -32,6 +33,7 @@
 #include "ui.h"
 #include "ui_list.h"
 #include "wakeword.h"
+#include "wake_pair.h"
 
 #define NVS_NS       "kbx_ui"
 #define NVS_BRIGHT   "bright_v1"
@@ -41,7 +43,7 @@
 /* Rows of the list. One with choices names its page too. */
 enum {
     ROW_VOLUME, ROW_BRIGHT, ROW_MIC, ROW_LOCK,
-    ROW_WAKE, ROW_SENS, ROW_VOICE, ROW_LISTEN, ROW_FOLLOW, ROW_SOUND,
+    ROW_WAKE_ENABLED, ROW_WAKE, ROW_AGENT_WAKE, ROW_SENS, ROW_VOICE, ROW_LISTEN, ROW_FOLLOW, ROW_CONFIRM, ROW_SOUND,
     ROW_LANG, ROW_DESIGN,
     ROW_WIFI, ROW_ACCOUNT, ROW_UPDATE,
     ROW_COUNT,
@@ -55,7 +57,10 @@ static const struct { uint8_t row, kind; uint8_t name; } MAIN[] = {
     { ROW_BRIGHT,  KBX_ROW_SLIDER, I18N_SET_BRIGHTNESS },
     { ROW_MIC,     KBX_ROW_SWITCH, I18N_SET_MICROPHONE },
     { ROW_LOCK,    KBX_ROW_SWITCH, I18N_SET_CHILD_LOCK },
+    { ROW_WAKE_ENABLED, KBX_ROW_SWITCH, I18N_SET_WAKE_ENABLED },
     { ROW_WAKE,    KBX_ROW_VALUE,  I18N_UI2_WAKEWORD },
+    { ROW_AGENT_WAKE, KBX_ROW_VALUE, I18N_SET_AGENT_WAKE },
+    { ROW_CONFIRM, KBX_ROW_VALUE,  I18N_SET_CONFIRM },
     { ROW_SENS,    KBX_ROW_VALUE,  I18N_SET_SENSITIVITY },
     { ROW_VOICE,   KBX_ROW_VALUE,  I18N_SET_VOICE },
     { ROW_LISTEN,  KBX_ROW_SWITCH, I18N_SET_KEEP_LISTENING },
@@ -106,6 +111,8 @@ static void store_one(int row, int v)
     case ROW_VOICE: (void)net_ws_set_voice_id(net_ws_voice_id((net_ws_voice_t)v)); break;
     case ROW_LISTEN: (void)net_ws_set_conversation_default(v != 0); break;
     case ROW_FOLLOW: (void)net_ws_set_max_followups((unsigned)v); break;
+    case ROW_AGENT_WAKE: (void)pair_set_secondary(v - 1); return;  /* sync is part of the setter */
+    case ROW_CONFIRM: if (kbx_confirmation_set(v) != ESP_OK) return; break;
     case ROW_SOUND:
         audio_cues_set_enabled(v != 0);
         if (v) (void)audio_cue_set_style_id(audio_cue_style_id((audio_cue_style_t)(v - 1)));
@@ -159,11 +166,13 @@ static int value_of(int row)
     case ROW_VOLUME: return (int)audio_volume();
     case ROW_BRIGHT: return s_bright;
     case ROW_MIC: return !audio_local_mute();
-    case ROW_WAKE: {
+    case ROW_WAKE_ENABLED: {
         wakeword_status_t st;
         wakeword_get_status(&st);
-        return st.enabled ? wakeword_get_phrase() + 1 : 0;
+        return st.enabled;
     }
+    case ROW_WAKE: return pair_primary() + 1;
+    case ROW_AGENT_WAKE: return pair_secondary() + 1;
     case ROW_SENS: {
         wakeword_sensitivity_t s;
         wakeword_get_sensitivity(&s);
@@ -172,6 +181,7 @@ static int value_of(int row)
     case ROW_VOICE: return net_ws_voice();
     case ROW_LISTEN: return net_ws_conversation_default();
     case ROW_FOLLOW: return (int)net_ws_max_followups();
+    case ROW_CONFIRM: return kbx_confirmation_get();
     case ROW_SOUND: return audio_cues_enabled() ? (int)audio_cue_style() + 1 : 0;
     case ROW_LANG:
         for (int i = 0; i < COUNT(LOCALES); i++) if (LOCALES[i] == i18n_locale()) return i;
@@ -184,10 +194,12 @@ static int value_of(int row)
 static int choices(int row)
 {
     switch (row) {
+    case ROW_AGENT_WAKE:
     case ROW_WAKE: return wakeword_phrase_count() + 1;
     case ROW_SENS: return 5;
     case ROW_VOICE: return NET_WS_VOICE_COUNT;
     case ROW_FOLLOW: return 4;
+    case ROW_CONFIRM: return KBX_CONFIRM_COUNT;
     case ROW_SOUND: return AUDIO_CUE_STYLE_COUNT + 1;
     case ROW_LANG: return COUNT(LOCALES);
     case ROW_DESIGN: return 2;
@@ -203,6 +215,8 @@ static const char *choice_name(int row, int i, char *buf, size_t cap)
     _Static_assert(COUNT(SOUND) == AUDIO_CUE_STYLE_COUNT + 1, "a name for every sound");
     _Static_assert(COUNT(VOICE) == NET_WS_VOICE_COUNT, "a name for every voice");
     switch (row) {
+    case ROW_CONFIRM: return kbx_confirmation_name(i);
+    case ROW_AGENT_WAKE:
     case ROW_WAKE: return i ? wakeword_phrase_text(i - 1) : i18n_str(I18N_SET_OFF);
     case ROW_SENS: return i18n_str((i18n_id_t)SENS[i]);
     case ROW_VOICE: return i18n_str((i18n_id_t)VOICE[i]);
@@ -252,7 +266,8 @@ static void refresh(void)
         else if (id == ROW_WIFI || id == ROW_ACCOUNT || id == ROW_UPDATE || id == ROW_NET || id == ROW_IP ||
                  choices(id)) kbx_list_set(row, 0, text_of(id, buf, sizeof(buf)));
         else if (id >= 0) kbx_list_set(row, value_of(id), NULL);
-        if (id == ROW_SENS) kbx_list_show(row, value_of(ROW_WAKE) != 0);
+        if (id == ROW_SENS) kbx_list_show(row, value_of(ROW_WAKE_ENABLED) != 0);
+        if (id == ROW_AGENT_WAKE) kbx_list_show(row, pair_available());
     }
 }
 
@@ -280,6 +295,8 @@ static void show(int page, int y)
         kbx_list_row(KBX_ROW_INFO, ROW_IP, i18n_str(I18N_SET_IP));
     } else {
         for (int i = 0; i < choices(page); i++) {
+            if (page == ROW_WAKE && (!i || !pair_primary_allowed(i - 1))) continue;
+            if (page == ROW_AGENT_WAKE && i && (!pair_supported(i - 1) || i - 1 == pair_primary())) continue;
             lv_obj_t *row = kbx_list_row(KBX_ROW_OPTION, ROW_CHOICE + i, choice_name(page, i, buf, sizeof(buf)));
             if (page == ROW_LANG) kbx_list_name_font(row, i18n_locale_font(LOCALES[i], I18N_FONT_16));
         }
@@ -292,9 +309,8 @@ static void show(int page, int y)
 static void choose(int row, int i)
 {
     if (row == ROW_WAKE) {
-        bool changed = wakeword_set_enabled(i != 0) == ESP_OK;
-        if (i) changed |= wakeword_set_phrase(i - 1) == ESP_OK;
-        if (changed) device_config_note_local_change();
+        if (i && i != value_of(row) && pair_primary_allowed(i - 1) && wakeword_set_phrase(i - 1) == ESP_OK)
+            device_config_note_local_change();
     } else if (row == ROW_SENS) {
         if (wakeword_set_sensitivity(i - 2) == ESP_OK) device_config_note_local_change();
     } else if (i != value_of(row)) {
@@ -327,6 +343,9 @@ static void on_row(int id, int value, bool done)
         return;
     case ROW_MIC: audio_set_local_mute(!audio_local_mute()); break;
     case ROW_LOCK: ui_settings_request(UI_SETTINGS_LOCK); return;
+    case ROW_WAKE_ENABLED:
+        if (wakeword_set_enabled(!value_of(ROW_WAKE_ENABLED)) == ESP_OK) device_config_note_local_change();
+        break;
     case ROW_LISTEN: store(ROW_LISTEN, !value_of(ROW_LISTEN)); break;
     case ROW_WIFI_ON: (void)net_wifi_set_enabled(!net_wifi_is_enabled()); break;
     case ROW_ACCOUNT: ui_settings_request(UI_SETTINGS_ACCOUNT); return;

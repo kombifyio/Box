@@ -128,6 +128,7 @@ static int32_t s_act_target = -1;
 static int32_t s_mark_base_opa = LV_OPA_COVER;
 static int32_t s_scrim_opa;
 static bool s_backdrop;
+static bool s_scene_hidden, s_hide_for_assist;
 static baked_t s_glow_l, s_ring_a_l, s_ring_b_l, s_core_l, s_core_glow_l;
 static int s_d;
 static int s_mark_base;        /* lv scale (256 = 1.0) that maps the asset to MARK_SCALE */
@@ -615,6 +616,15 @@ void aura_orb_set_state(aura_state_t state)
     apply_palette();
 }
 
+void aura_orb_set_assist(bool assist)
+{
+    const kbx_display_profile_t *p = kbx_display_profile();
+    s_hide_for_assist = assist && (p->mono || (p->shape == KBX_SHAPE_WIDE && !p->rims));
+    aura_orb_set_hidden(s_scene_hidden);
+    if (s_mark) lv_obj_set_flag(s_mark, LV_OBJ_FLAG_HIDDEN, assist);
+    if (s_mark_idle) lv_obj_set_flag(s_mark_idle, LV_OBJ_FLAG_HIDDEN, assist);
+}
+
 void aura_orb_set_backdrop(bool on)
 {
     if (!s_scrim || on == s_backdrop) return;
@@ -667,6 +677,8 @@ aura_state_t aura_orb_state(void) { return s_state; }
 
 void aura_orb_set_hidden(bool hidden)
 {
+    s_scene_hidden = hidden;
+    hidden |= s_hide_for_assist;
     if (!s_root || lv_obj_has_flag(s_root, LV_OBJ_FLAG_HIDDEN) == hidden) return;
     if (hidden) lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_remove_flag(s_root, LV_OBJ_FLAG_HIDDEN);

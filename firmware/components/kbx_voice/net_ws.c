@@ -44,6 +44,7 @@
 #include "audio.h"
 #include "cloud_auth.h"
 #include "box_status.h"
+#include "assist_confirmation.h"
 #include "device_config.h"
 #include "edge_sync.h"
 #include "i18n.h"
@@ -2447,13 +2448,16 @@ static int build_start_locked(char *start_frame, size_t capacity)
             memset(earlier, 0, sizeof(earlier));
             return length;
         }
+        char confirmation[40] = "";
+        if (s_assist_open) snprintf(confirmation, sizeof(confirmation), ",\"assist_confirmation\":\"%s\"",
+                                     kbx_confirmation_id(kbx_confirmation_get()));
         return snprintf(start_frame, capacity,
-            "{\"type\":\"start\",\"media_transport\":\"websocket\",%s%s,"
+            "{\"type\":\"start\",\"media_transport\":\"websocket\",%s%s%s,"
             "\"client_features\":[\"goodbye\"],"
             "\"conversation_control\":{\"version\":1,\"mode\":\"oneshot\"},"
             "\"activity_detection\":{\"automatic\":true}%s%s}", lang,
             talk ? ",\"intent\":\"conversation\"" : s_wake_turn ? ",\"intent\":\"assist\"" : "",
-            caps_block, wake_block);
+            confirmation, caps_block, wake_block);
     }
     /* Front door: a plain session asks the server to recognise spoken mode
      * commands and Companion requests in the final transcript and to answer
@@ -3920,7 +3924,7 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     if (s_wake_turn) {
         if (wake->phrase) strlcpy(s_wake_phrase, wake->phrase, sizeof(s_wake_phrase));
         device_config_wake_shortcut_t shortcut;
-        if (device_config_wake_shortcut(s_wake_phrase, &shortcut)) {
+        if (device_config_wake_shortcut(wake->detected_phrase, &shortcut)) {
             s_turn_bound = true;
             strlcpy(s_turn_target, shortcut.target, sizeof(s_turn_target));
             s_turn_conversation = shortcut.conversation;
@@ -3956,8 +3960,8 @@ static bool start_talk_request(bool conversation, uint32_t wake_mute_epoch,
     s_conversation = false;
     /* assist.conversation (default on): a tap asks for the governed
      * conversation mode, so the box keeps listening after its reply without a
-     * second gesture. A wake word starts Assist, which answers and stops; the
-     * person can still ask for a conversation in words. Only the Cloud session
+     * second gesture. The primary word opens Assist, the secondary opens
+     * the same conversation as a tap. Only the Cloud session
      * has the control; a plain server keeps the one-shot turn.
      * A bound phrase states its own entry mode (ai-platform-ojx2): "oneshot"
      * answers and stops, "conversation" keeps the assistant's floor. The

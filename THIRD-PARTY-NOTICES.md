@@ -6,6 +6,17 @@ refresh this file whenever a pin changes. Registry components are restored at
 build time into the gitignored `firmware/managed_components/` and are not
 vendored in this repository.
 
+The Assist mascot is kombify's own Kubi artwork. The source in
+`firmware/components/kbx_ui/assets/src/kubi-listening-head.png` comes from
+`kombify-Brand/apps/blog/static/newsletter/kubi-listening-head.png`
+(SHA-256 `cf09ecff9fa6e6f0ae2d0e8caba7dd8204f8a0ccb56240afe241a96eaa122e99`).
+`node firmware/tools/gen_rosette.mjs --kubi` generates the flash-backed
+176 px image for colour panels. The monochrome adaptation in
+`firmware/components/kbx_ui/assets/src/kubi-mono.svg` traces the same
+portrait. `node firmware/tools/gen_rosette.mjs --kubi-mono` uses
+`rsvg-convert` at generation time to produce its 80 × 70 px mask.
+The trademark notice in `NOTICE` applies.
+
 | Component | Version | License | Source |
 | --- | --- | --- | --- |
 | ESP-IDF (core, FreeRTOS, mbedTLS, drivers) | 6.0.3 | Apache-2.0 (components carry their own SPDX headers) | https://github.com/espressif/esp-idf |

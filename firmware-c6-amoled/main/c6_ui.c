@@ -14,10 +14,13 @@
 
 #include "assets/kbx_orb_glow.h"
 #include "assets/kombify_rosette.h"
+#include "kubi_view.h"
 #include "c6_audio.h"
 #include "c6_power.h"
+#include "assist_confirmation.h"
 #include "c6_voice.h"
 #include "c6_wake.h"
+#include "wake_pair.h"
 #include "caption.h"
 #include "cloud_auth.h"
 #include "display_design.h"
@@ -69,7 +72,12 @@ static const orb_layers_t CLASSIC_ORB = { .ring = 817, .core = 650, .halo_min = 
 static const orb_layers_t WATCH_ORB = { .glow = 1280, .ring = 838, .core = 680, .halo_min = 800, .halo_max = 880, .ring_w = 10, .halo_step = 6 };
 static const kbx_display_profile_t *P;
 static const orb_layers_t *s_layers;
-#define SWIPE_MIN_PX     (P->h / 8)       /* a downward swipe from the top strip opens the settings */
+/* Keep the controls clear of the curved bezel without shrinking the orb. */
+#define RIM_INSET        (2 * P->gap)
+#define RIM_CY           (RIM_INSET + P->btn_h / 2)
+#define SWIPE_START_H    (RIM_INSET + P->btn_h + P->margin)
+#define SWIPE_MIN_PX     (P->h / 8)
+#define TAP_SLOP_PX      (P->btn_h / 2)
 #define SCRIM_OPA        (255 * KBX_REPLY_SCRIM_PCT / 100)   /* ground over the orb behind the sentence */
 #define GLOW_OPA_REST    89                                  /* .35, as aura_orb.c */
 #define GLOW_OPA_ALIVE   255
@@ -80,6 +88,7 @@ typedef enum { ORB_INACTIVE, ORB_CONNECTING, ORB_LISTENING, ORB_PROCESSING, ORB_
 static const uint32_t LEAD[] = { 0x9CA3B8, 0x38BDF8, 0x34D399, 0xFBBF24, 0x818CF8, 0xF87171 };
 static const uint32_t TRAIL[] = { 0x64748B, 0x818CF8, 0x38BDF8, 0xF472B6, 0xA78BFA, 0xFB7185 };
 
+static kbx_kubi_view_t s_kubi;
 static lv_obj_t *s_halo, *s_ring, *s_core, *s_mark, *s_stage, *s_say, *s_pill, *s_pill_label, *s_wifi_icon;
 static lv_obj_t *s_glow, *s_scrim, *s_time, *s_bat;       /* watch design only */
 static lv_obj_t *s_confirm, *s_confirm_title;            /* power-off confirmation */
@@ -100,8 +109,9 @@ static bool s_say_on;
 static uint32_t s_idle_since_ms;
 static lv_point_t s_press;             /* touch-down point (swipe start) */
 static bool s_swipe_armed;
-static char s_pill_buf[64];
-static char s_pill_last[64];
+static bool s_dragged;                /* stays set if the finger returns to the start */
+static char s_pill_buf[96];
+static char s_pill_last[96];
 static bool s_pair_open;
 static char s_pair_uri[256];
 static int64_t s_paired_at;
@@ -441,7 +451,8 @@ static void build_pair_sheet(lv_obj_t *scr)
  * with what this board can set. A setting with several values opens a page
  * with its choices; a chosen one leads back to the list. */
 enum {
-    ROW_VOLUME, ROW_BRIGHT, ROW_WAKE, ROW_FOLLOW, ROW_LANG, ROW_DESIGN, ROW_WIFI, ROW_ACCOUNT, ROW_VERSION, ROW_POWER,
+    ROW_VOLUME, ROW_BRIGHT, ROW_WAKE_MENU, ROW_WAKE_ENABLED, ROW_WAKE, ROW_AGENT_WAKE,
+    ROW_FOLLOW, ROW_CONFIRM, ROW_LANG, ROW_DESIGN, ROW_WIFI, ROW_ACCOUNT, ROW_VERSION, ROW_POWER,
     ROW_NET, ROW_IP, ROW_FORGET,
     PAGE_MAIN,
     ROW_CHOICE = 32,             /* + index of the choice */
@@ -534,7 +545,9 @@ static const i18n_locale_t LOCALES[] = {
 static int choices(int row)
 {
     switch (row) {
+    case ROW_AGENT_WAKE:
     case ROW_WAKE: return C6_WAKE_COUNT + 1;
+    case ROW_CONFIRM: return KBX_CONFIRM_COUNT;
     case ROW_FOLLOW: return 4;
     case ROW_LANG: return LOCALE_COUNT;
     case ROW_DESIGN: return 2;
@@ -548,7 +561,10 @@ static int value_of(int row)
     switch (row) {
     case ROW_VOLUME: return c6_audio_volume();
     case ROW_BRIGHT: return s_bright;
-    case ROW_WAKE: return (int)c6_wake_phrase() + 1;
+    case ROW_CONFIRM: return kbx_confirmation_get();
+    case ROW_WAKE_ENABLED: return c6_wake_phrase() != C6_WAKE_OFF;
+    case ROW_WAKE: return pair_primary() + 1;
+    case ROW_AGENT_WAKE: return pair_secondary() + 1;
     case ROW_FOLLOW: return (int)c6_voice_max_followups();
     case ROW_LANG:
         for (int i = 0; i < LOCALE_COUNT; i++) if (LOCALES[i] == i18n_locale()) return i;
@@ -562,8 +578,9 @@ static const char *choice_name(int row, int i, char *buf, size_t cap)
 {
     if (row == ROW_LANG) return i18n_language_name(LOCALES[i]);
     if (row == ROW_DESIGN) return i18n_str(i ? I18N_DESIGN_WATCH : I18N_DESIGN_CLASSIC);
+    if (row == ROW_CONFIRM) return kbx_confirmation_name(i);
     if (!i) return i18n_str(I18N_SET_OFF);
-    if (row == ROW_WAKE) return c6_wake_phrase_name((c6_wake_phrase_t)(i - 1));
+    if (row == ROW_WAKE || row == ROW_AGENT_WAKE) return c6_wake_phrase_name((c6_wake_phrase_t)(i - 1));
     snprintf(buf, cap, "%d", i);
     return buf;
 }
@@ -580,6 +597,7 @@ static const char *text_of(int row, char *buf, size_t cap)
         cloud_auth_get_status(&st);
         return i18n_str(st.paired ? I18N_CLOUD_CONNECTED : I18N_ACCOUNT_CONNECT);
     }
+    case ROW_WAKE_MENU: return i18n_str(value_of(ROW_WAKE_ENABLED) ? I18N_SET_ACTIVE : I18N_SET_OFF);
     case ROW_VERSION: return esp_app_get_description()->version;
     default: return choice_name(row, value_of(row), buf, cap);
     }
@@ -593,7 +611,7 @@ static void settings_refresh(void)
         const int id = kbx_list_id(row);
         char buf[24];
         if (id >= ROW_CHOICE) kbx_list_set(row, id - ROW_CHOICE == active, NULL);
-        else if (id == ROW_VOLUME || id == ROW_BRIGHT) kbx_list_set(row, value_of(id), NULL);
+        else if (id == ROW_VOLUME || id == ROW_BRIGHT || id == ROW_WAKE_ENABLED) kbx_list_set(row, value_of(id), NULL);
         else if (id >= 0 && id != ROW_POWER && id != ROW_FORGET) kbx_list_set(row, 0, text_of(id, buf, sizeof(buf)));
     }
 }
@@ -602,7 +620,9 @@ static void choose(int row, int i)
 {
     if (row != ROW_LANG && i == value_of(row)) return;
     switch (row) {
-    case ROW_WAKE: c6_wake_set_phrase((c6_wake_phrase_t)(i - 1)); break;
+    case ROW_CONFIRM: (void)kbx_confirmation_set(i); break;
+    case ROW_WAKE: pair_set_primary(i - 1); break;
+    case ROW_AGENT_WAKE: (void)pair_set_secondary(i - 1); break;
     case ROW_FOLLOW: (void)c6_voice_set_max_followups((unsigned)i); break;
     /* Also the shown one: an account language the screen cannot show (hi)
      * leaves the row on English. */
@@ -612,17 +632,24 @@ static void choose(int row, int i)
     }
 }
 
+static void settings_back(void)
+{
+    if (s_page == PAGE_MAIN) settings_close();
+    else if (s_page == ROW_WAKE || s_page == ROW_AGENT_WAKE || s_page == ROW_CONFIRM)
+        settings_show(ROW_WAKE_MENU, 0);
+    else settings_show(PAGE_MAIN, s_main_y);
+}
+
 static void on_row(int id, int value, bool done)
 {
     if (id >= ROW_CHOICE) {
         choose(s_page, id - ROW_CHOICE);
-        settings_show(PAGE_MAIN, s_main_y);
+        settings_back();
         return;
     }
     switch (id) {
     case KBX_LIST_BACK:
-        if (s_page == PAGE_MAIN) settings_close();
-        else settings_show(PAGE_MAIN, s_main_y);
+        settings_back();
         return;
     case ROW_VOLUME:
         if (done) c6_audio_set_volume(value);
@@ -631,6 +658,10 @@ static void on_row(int id, int value, bool done)
         s_bright = (uint8_t)value;
         bsp_display_brightness_set(s_bright);
         if (done) brightness_store();
+        return;
+    case ROW_WAKE_ENABLED:
+        c6_wake_set_phrase(value_of(id) ? C6_WAKE_OFF : (c6_wake_phrase_t)pair_primary());
+        settings_refresh();
         return;
     case ROW_POWER: power_confirm_open(); return;
     case ROW_FORGET:
@@ -649,7 +680,7 @@ static void on_row(int id, int value, bool done)
     }
     default: break;
     }
-    s_main_y = kbx_list_scroll_y();
+    if (s_page == PAGE_MAIN) s_main_y = kbx_list_scroll_y();
     settings_show(id, 0);
 }
 
@@ -657,15 +688,23 @@ static void settings_show(int page, int y)
 {
     static const struct { uint8_t row, kind, name; } MAIN[] = {
         { ROW_VOLUME, KBX_ROW_SLIDER, I18N_VOLUME },     { ROW_BRIGHT, KBX_ROW_SLIDER, I18N_SET_BRIGHTNESS },
-        { ROW_WAKE, KBX_ROW_VALUE, I18N_UI2_WAKEWORD },  { ROW_FOLLOW, KBX_ROW_VALUE, I18N_SET_FOLLOWUPS },
+        { ROW_WAKE_MENU, KBX_ROW_VALUE, I18N_SET_WAKE_ENABLED }, { ROW_FOLLOW, KBX_ROW_VALUE, I18N_SET_FOLLOWUPS },
         { ROW_LANG, KBX_ROW_VALUE, I18N_SET_LANGUAGE },  { ROW_DESIGN, KBX_ROW_VALUE, I18N_SET_DESIGN },
         { ROW_WIFI, KBX_ROW_VALUE, I18N_SET_WIFI },      { ROW_ACCOUNT, KBX_ROW_VALUE, I18N_SET_ACCOUNT },
         { ROW_VERSION, KBX_ROW_INFO, I18N_SET_VERSION }, { ROW_POWER, KBX_ROW_ALERT, I18N_POWER_OFF },
     };
+    static const struct { uint8_t row, kind, name; } WAKE[] = {
+        { ROW_WAKE_ENABLED, KBX_ROW_SWITCH, I18N_SET_ACTIVE },
+        { ROW_WAKE, KBX_ROW_VALUE, I18N_UI2_WAKEWORD },
+        { ROW_AGENT_WAKE, KBX_ROW_VALUE, I18N_SET_AGENT_WAKE },
+        { ROW_CONFIRM, KBX_ROW_VALUE, I18N_SET_CONFIRM },
+    };
     _Static_assert(I18N__COUNT <= UINT8_MAX, "a message id fits the table");
     const int rows = (int)(sizeof(MAIN) / sizeof(MAIN[0]));
+    const int wake_rows = (int)(sizeof(WAKE) / sizeof(WAKE[0]));
     const char *title = NULL;
     for (int i = 0; i < rows; i++) if (MAIN[i].row == page) title = i18n_str((i18n_id_t)MAIN[i].name);
+    for (int i = 0; i < wake_rows; i++) if (WAKE[i].row == page) title = i18n_str((i18n_id_t)WAKE[i].name);
     s_page = page;
     kbx_list_begin(s_settings, title, i18n_font(I18N_FONT_20), i18n_locale() == I18N_LOCALE_AR, on_row);
     if (page == PAGE_MAIN) {
@@ -673,6 +712,9 @@ static void settings_show(int page, int y)
             lv_obj_t *row = kbx_list_row((kbx_row_kind_t)MAIN[i].kind, MAIN[i].row, i18n_str((i18n_id_t)MAIN[i].name));
             if (MAIN[i].row == ROW_BRIGHT) kbx_list_min(row, BRIGHT_MIN);
         }
+    } else if (page == ROW_WAKE_MENU) {
+        for (int i = 0; i < wake_rows; i++)
+            kbx_list_row((kbx_row_kind_t)WAKE[i].kind, WAKE[i].row, i18n_str((i18n_id_t)WAKE[i].name));
     } else if (page == ROW_WIFI) {
         kbx_list_row(KBX_ROW_INFO, ROW_NET, i18n_str(I18N_SET_NETWORK));
         kbx_list_row(KBX_ROW_INFO, ROW_IP, i18n_str(I18N_SET_IP));
@@ -681,6 +723,8 @@ static void settings_show(int page, int y)
     } else {
         char buf[8];
         for (int i = 0; i < choices(page); i++) {
+            if (page == ROW_WAKE && (!i || i - 1 == pair_secondary())) continue;
+            if (page == ROW_AGENT_WAKE && i && i - 1 == pair_primary()) continue;
             lv_obj_t *row = kbx_list_row(KBX_ROW_OPTION, ROW_CHOICE + i, choice_name(page, i, buf, sizeof(buf)));
             if (page == ROW_LANG) kbx_list_name_font(row, i18n_locale_font(LOCALES[i], I18N_FONT_20));
         }
@@ -935,7 +979,14 @@ static void tick_cb(lv_timer_t *t)
     case C6_VOICE_IDLE:
     default:
         if (wifi && st.paired && c6_wake_listening()) {
-            snprintf(s_pill_buf, sizeof(s_pill_buf), i18n_str(I18N_WAKE_SAY), c6_wake_phrase_name(c6_wake_phrase()));
+            const int second = pair_secondary();
+            const char *primary = c6_wake_phrase_name((c6_wake_phrase_t)pair_primary());
+            if (second >= 0 && pair_ready()) {
+                snprintf(s_pill_buf, sizeof(s_pill_buf), i18n_str(I18N_WAKE_PAIR), primary,
+                         c6_wake_phrase_name((c6_wake_phrase_t)second));
+            } else {
+                snprintf(s_pill_buf, sizeof(s_pill_buf), i18n_str(I18N_WAKE_SAY), primary);
+            }
             pill_set(s_pill_buf);
         } else {
             pill_set(i18n_str(!wifi ? I18N_NO_WIFI : st.paired ? I18N_UI2_TAP_TO_TALK : I18N_PAIR_TAP));
@@ -949,13 +1000,16 @@ static void tick_cb(lv_timer_t *t)
     char caption[256];
     bool agent = false;
     uint32_t seq = 0;
-    bool has = c6_voice_caption(caption, sizeof(caption), &agent, &seq);
+    bool has = c6_voice_caption(caption, sizeof(caption) - 4, &agent, &seq);
     /* An answer that could not be played: the S3 boards' sentence instead of
      * the text of the answer. */
     static bool unplayed_shown, unreadable;
     const bool unplayed = (vs == C6_VOICE_ERROR || vs == C6_VOICE_IDLE) && c6_voice_error_kind() == KBX_VOICE_ERR_REPLY;
     if (unplayed) has = agent = true;
-    if (seq != s_caption_seq || unplayed != unplayed_shown) {
+    const bool is_assist = vs == C6_VOICE_IDLE ? s_kubi.visible :
+                           vs != C6_VOICE_ERROR && !c6_voice_companion();
+    const kbx_kubi_layout_t layout = kbx_kubi_layout(P);
+    if (seq != s_caption_seq || unplayed != unplayed_shown || s_kubi.visible != is_assist) {
         s_caption_seq = seq;
         unplayed_shown = unplayed;
         if (unplayed) strlcpy(caption, i18n_str(I18N_ERR_REPLY), sizeof(caption));
@@ -964,7 +1018,14 @@ static void tick_cb(lv_timer_t *t)
         for (const char *p = caption; *p; p++) chars += ((unsigned char)*p & 0xC0) != 0x80;
         const lv_font_t *font = chars > SENTENCE_LONG ? i18n_font(I18N_FONT_20) : large_font();
         unreadable = kbx_caption_unreadable(caption, font);   /* the orb stays in front */
-        kbx_caption_wrap(caption, sizeof(caption), font, lv_obj_get_style_width(s_say, 0));
+        const int width = lv_obj_get_style_width(s_say, 0);
+        if (is_assist) {
+            lv_point_t sz;
+            lv_text_get_size(&sz, caption, font, 0, 4, width, LV_TEXT_FLAG_NONE);
+            if (sz.y > layout.text_h) font = i18n_font(I18N_FONT_20);
+        }
+        kbx_caption_wrap(caption, sizeof(caption) - 4, font, width);
+        if (is_assist) kbx_caption_fit_h(caption, font, width, layout.text_h, 4);
         lv_obj_set_style_text_font(s_say, font, 0);
         lv_obj_set_style_text_color(s_say, lv_color_hex(agent ? KBX_COL_TEXT_HI : KBX_COL_TEXT_MID), 0);
         lv_label_set_text(s_say, caption);
@@ -973,7 +1034,15 @@ static void tick_cb(lv_timer_t *t)
     if (vs != C6_VOICE_IDLE) s_idle_since_ms = 0;
     else if (!s_idle_since_ms) s_idle_since_ms = now_ms | 1U;
     bool hold = vs != C6_VOICE_IDLE || now_ms - s_idle_since_ms < SENTENCE_HOLD_MS;
-    sentence_show(has && hold && !unreadable);
+    bool sentence = has && hold && !unreadable;
+    bool assist = is_assist && (vs != C6_VOICE_IDLE || sentence);
+    if (kbx_kubi_show(&s_kubi, P, assist, sentence)) {
+        lv_obj_set_flag(s_mark, LV_OBJ_FLAG_HIDDEN, assist);
+        lv_obj_t *box = lv_obj_get_parent(s_say);
+        lv_obj_set_height(box, assist ? layout.text_h : P->front_h);
+        lv_obj_align(box, LV_ALIGN_CENTER, 0, at_y(assist ? layout.text_cy : P->front_cy));
+    }
+    sentence_show(sentence);
 
     static int wifi_shown = -1;
     if (wifi_shown != (int)wifi) {
@@ -1058,18 +1127,19 @@ static void build_rim(lv_obj_t *scr)
     lv_obj_set_style_border_color(gear, lv_color_hex(KBX_COL_LINE), 0);
     lv_obj_set_style_border_width(gear, 1, 0);
     lv_obj_set_style_shadow_width(gear, 0, 0);
-    lv_obj_align(gear, LV_ALIGN_TOP_RIGHT, -P->margin / 2, P->rim_h - P->btn_h - 2);
+    lv_obj_align(gear, LV_ALIGN_TOP_RIGHT, -RIM_INSET, RIM_INSET);
+    lv_obj_set_ext_click_area(gear, P->gap);
     lv_obj_t *gl = label(gear, &lv_font_montserrat_20, KBX_COL_TEXT_MID);
     lv_label_set_text(gl, LV_SYMBOL_SETTINGS);
     lv_obj_center(gl);
     lv_obj_add_event_cb(gear, settings_open_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *grab = plain(scr);
-    lv_obj_set_size(grab, 44, 4);
-    lv_obj_set_style_radius(grab, 2, 0);
+    lv_obj_set_size(grab, P->rim_h, P->gap / 2);
+    lv_obj_set_style_radius(grab, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(grab, lv_color_hex(KBX_COL_TEXT_LO), 0);
-    lv_obj_set_style_bg_opa(grab, LV_OPA_40, 0);
-    lv_obj_align(grab, LV_ALIGN_TOP_MID, 0, 6);
+    lv_obj_set_style_bg_opa(grab, LV_OPA_70, 0);
+    lv_obj_align(grab, LV_ALIGN_TOP_MID, 0, RIM_INSET);
 }
 
 /* The sentence layer: one label, centred in front of the orb. */
@@ -1113,6 +1183,9 @@ static void build_scene(lv_obj_t *scr)
     lv_obj_set_style_bg_color(scr, lv_color_hex(KBX_COL_BG), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
+    /* A pull from the empty Classic header must keep its start point when
+     * the finger crosses into the orb's talk target. */
+    lv_obj_add_flag(scr, LV_OBJ_FLAG_PRESS_LOCK);
 
     /* The stage is the talk target. Watch: the whole face, one full-screen
      * layer root so the glow can reach under the rims; the settings button and
@@ -1140,41 +1213,40 @@ static void build_scene(lv_obj_t *scr)
         lv_obj_set_style_bg_opa(s_scrim, LV_OPA_TRANSP, 0);
 
         /* Top rim: Wi-Fi and battery left, the time in the middle. */
-        lv_obj_align(s_wifi_icon, LV_ALIGN_LEFT_MID, P->margin + 6, at_y(P->chrome_cy));
+        lv_obj_align(s_wifi_icon, LV_ALIGN_LEFT_MID, RIM_INSET, at_y(RIM_CY));
         s_bat = label(scr, &lv_font_montserrat_16, KBX_COL_TEXT_MID);
         lv_label_set_text(s_bat, "");
         lv_obj_align_to(s_bat, s_wifi_icon, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
         s_time = label(scr, &lv_font_montserrat_28, KBX_COL_TEXT_HI);
         lv_label_set_text(s_time, "");
-        lv_obj_align(s_time, LV_ALIGN_CENTER, 0, at_y(P->chrome_cy));
+        lv_obj_align(s_time, LV_ALIGN_CENTER, 0, at_y(RIM_CY));
     } else {
         /* Brand left, Wi-Fi beside the settings button. */
         lv_obj_t *brand = label(scr, &lv_font_montserrat_20, KBX_COL_BRAND);
         lv_label_set_text(brand, "kombify");
-        lv_obj_align(brand, LV_ALIGN_LEFT_MID, P->margin + 6, at_y(P->chrome_cy));
-        lv_obj_align(s_wifi_icon, LV_ALIGN_RIGHT_MID, -(P->margin / 2 + P->btn_h + P->gap), at_y(P->chrome_cy));
+        lv_obj_align(brand, LV_ALIGN_LEFT_MID, RIM_INSET, at_y(RIM_CY));
+        lv_obj_align(s_wifi_icon, LV_ALIGN_RIGHT_MID, -(RIM_INSET + P->btn_h + P->gap), at_y(RIM_CY));
     }
     build_rim(scr);
+    kbx_kubi_create(&s_kubi, scr);
     build_say(scr);
     build_pill(scr);
 }
 
-/* ── Settings: swipe down from the top edge ──────────────────────────── */
+/* ── Settings: swipe down from the header ───────────────────────────── */
 
-/* The corner button sits where the panel's touch is unreliable, so a swipe
- * down that starts in the top strip opens the settings as well (the round S3
- * board does the same from its top bezel, firmware/components/kbx_ui/touch.c).
- * LVGL reports press and release to the input device; the points in between
- * are polled. */
+/* The whole header accepts a pull, from the edge to just below the gear.
+ * LVGL reports press and release to the input device. Poll in between. */
 static bool swipe_check(lv_point_t end)
 {
-    if (!s_swipe_armed || s_press.y > P->edge_h) return false;
+    if (!s_swipe_armed) return false;
     int dy = end.y - s_press.y;
-    int dx = end.x > s_press.x ? end.x - s_press.x : s_press.x - end.x;
-    if (dy < SWIPE_MIN_PX || dy <= dx) return false;
+    int dx = LV_ABS(end.x - s_press.x);
+    if (dx > TAP_SLOP_PX || LV_ABS(dy) > TAP_SLOP_PX) s_dragged = true;
+    if (s_press.y >= SWIPE_START_H || dy < SWIPE_MIN_PX || dy <= dx) return false;
     s_swipe_armed = false;
     if (settings_visible() || s_pair_open) return false;
-    ESP_LOGI(TAG, "swipe down from the top edge (y=%d, travel %d px) -> settings", (int)s_press.y, dy);
+    ESP_LOGI(TAG, "swipe down from the header (y=%d, travel %d px) -> settings", (int)s_press.y, dy);
     settings_open_cb(NULL);
     return true;
 }
@@ -1186,9 +1258,12 @@ static void touch_cb(lv_event_t *e)
     lv_indev_get_point(indev, &p);
     if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
         s_press = p;
-        s_swipe_armed = true;
+        s_dragged = false;
+        s_swipe_armed = !s_screen_off && !s_pair_open && !settings_visible();
     } else {
-        (void)swipe_check(p);
+        /* LVGL follows RELEASED with CLICKED on a non-scrolling face. A quick
+         * pull or an abandoned drag must not also tap the gear or start voice. */
+        if (swipe_check(p) || s_dragged) lv_indev_reset(indev, NULL);
         s_swipe_armed = false;
     }
 }
@@ -1200,7 +1275,7 @@ static void swipe_poll_cb(lv_timer_t *t)
     if (!s_swipe_armed || !indev || lv_indev_get_state(indev) != LV_INDEV_STATE_PRESSED) return;
     lv_point_t p;
     lv_indev_get_point(indev, &p);
-    (void)swipe_check(p);
+    if (swipe_check(p)) lv_indev_wait_release(indev);
 }
 
 /* KBX swipe: the same decision with a synthetic stroke, for the serial log. */

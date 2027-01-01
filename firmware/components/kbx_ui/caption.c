@@ -148,3 +148,43 @@ bool kbx_caption_unreadable(char *text, const lv_font_t *font)
 {
     return kbx_caption_sanitize(text, font) > 0 || !text[strspn(text, " ")];
 }
+
+/* Fit text into `lines` lines of the caption zone. What does not fit is cut at
+ * a whole word and closed with an ellipsis, so the last visible line is never
+ * a half word. The buffer holds at least 4 spare bytes after the text. */
+void kbx_caption_fit_h(char *text, const lv_font_t *font, int width, int avail_h, int max_lines)
+{
+    int line_h = lv_font_get_line_height(font);
+    int lines = (avail_h + 4) / (line_h + 4);
+    if (lines < 1) lines = 1;
+    if (lines > max_lines) lines = max_lines;
+    int max_h = lines * line_h + (lines - 1) * 4;
+    lv_point_t sz;
+    lv_text_get_size(&sz, text, font, 0, 4, width, LV_TEXT_FLAG_NONE);
+    if (sz.y <= max_h) return;
+    /* the longest prefix that fits together with the ellipsis (binary search
+     * on the byte position, always on a UTF-8 boundary) */
+    size_t lo = 0, hi = strlen(text);
+    while (lo + 1 < hi) {
+        size_t mid = (lo + hi) / 2;
+        while (mid > lo && ((unsigned char)text[mid] & 0xC0) == 0x80) mid--;
+        if (mid <= lo) break;
+        char sv[4];
+        memcpy(sv, text + mid, 4);
+        memcpy(text + mid, "\xE2\x80\xA6", 4);   /* ellipsis + NUL */
+        lv_text_get_size(&sz, text, font, 0, 4, width, LV_TEXT_FLAG_NONE);
+        memcpy(text + mid, sv, 4);
+        if (sz.y <= max_h) lo = mid; else hi = mid;
+    }
+    size_t cut = lo;
+    /* back to the last whole word when there is a space or a set line break to cut
+     * at; Chinese has no spaces, every character of it (E3 to E9) is a word */
+#define HAN(c) ((unsigned char)(c) >= 0xE3 && (unsigned char)(c) <= 0xE9)
+    size_t k = cut;
+    while (k > 0 && text[k] != ' ' && text[k] != '\n' && !HAN(text[k])) k--;
+    if (k > 0) cut = k < cut && HAN(text[k]) ? k + 3 : k;
+#undef HAN
+    while (cut > 0 && (text[cut - 1] == ' ' || text[cut - 1] == '\n' || text[cut - 1] == ',' || text[cut - 1] == ';' ||
+                       text[cut - 1] == ':')) cut--;
+    memcpy(text + cut, "\xE2\x80\xA6", 4);
+}

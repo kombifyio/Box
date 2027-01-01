@@ -80,7 +80,10 @@ session-bound receipts:
   said ends it as well, and after 100 s of silence the box does so itself. Mode
   `oneshot` ends the conversation and the usual follow-up rule applies again.
   A tap opens the session in this mode (`front_door.mode`): it starts the Voice
-  Agent. A wake word starts Assist: a quick answer with no question after
+  Agent. A wake word opens a registered Companion session with the selected
+  intent. The secondary word asks for conversation mode once the server
+  listens. Only a matching accepted receipt opens continued listening.
+  The primary word starts Assist for a quick answer with no question after
   closing words ("Danke", "Das war's", "Nein", "Ende"), where
   `assist.max_followups` bounds only autonomous stages and never cuts off a
   spoken turn.
@@ -122,15 +125,21 @@ long hold:
 
 - **Layout:** computed from the panel size by the S3 boards' display profile
   (`firmware/components/kbx_ui/display_profile.c`).
-- **Settings:** a downward swipe that starts in the top strip opens them, as on
-  the round S3 board; the corner button does too, and a grab handle at the top
-  edge shows where to swipe. They are the same flat list as there
-  (`firmware/components/kbx_ui/ui_list.c`): volume, brightness, wake word,
+- **Settings** open with a tap on the gear or a downward swipe anywhere in
+  the top 96 px. In both designs the handle and gear sit 24 px below the top.
+  The gear also sits 24 px from the right and has an 80 × 80 px touch target
+  around the 56 px button. A pull travels at least 56 px and farther down
+  than sideways. A drag on the home screen never doubles as a voice tap.
+  The shared list
+  (`firmware/components/kbx_ui/ui_list.c`) includes volume, brightness, wake words,
   follow-ups, language, design, Wi-Fi, account, version and, as the last row,
   power off with a confirmation. A tap on the head or a swipe back closes them;
   so does a voice turn or a minute without a touch. LVGL reports touch-down and
   release to the input device, the points in between are polled every 25 ms
-  (`c6_ui.c`, `swipe_check`).
+  (`c6_ui.c`, `swipe_check`). The wake words page holds the main switch,
+  the two phrase choices and the feedback after a successful Assist action.
+  The large Kubi portrait remains above the live words in Assist. Voice Agent
+  uses the rosette.
 - **Idle and active:** the values are the shared ones in `ui_theme.h`
   (`KBX_IDLE_MARK_*`, `KBX_STATE_FADE_MS`). At rest the kombify mark keeps 45 %
   of its colour (recoloured toward grey) at 62 % brightness; wake, connecting,
@@ -188,8 +197,8 @@ the C6, the same routes, device id derivation and document
   kind `kombify-box`, display name `kombify Box C6`.
 - A cycle is a check-in (boot, a changed reported value, every 5 min) or a
   settings poll with `If-None-Match`, and a write-back with `If-Match` for a
-  local change (volume, wake word, follow-ups, language; it settles 4 s so a
-  slider drag is one write). An account without a document is seeded from the
+  local change (volume, wake words, confirmation, follow-ups, language).
+  Changes settle for 4 s so a slider drag is one write. An account without a document is seeded from the
   box. A newer account revision replaces an unsent local change. The poll
   period is the Gateway's `x-kombify-poll-after` (clamped to 5 to 300 s, 60 s
   without it), so an open dashboard reaches the box in about 10 s.
@@ -200,9 +209,11 @@ the C6, the same routes, device id derivation and document
   path, now 6 KB) is static.
 - Applied: `wake.enabled`, `wake.phrase` (Kombify, Hey Kombify, Hey Kubi, Hey
   Jarvis as `kombify`, `hey_kombify`, `hey_kubi`, `hey_jarvis`),
-  `assist.max_followups`, `audio.volume`, `locale` (`en`, `de`, `es`, `fr`,
-  `zh-Hans`, `ar`, `hi`; see Screen, Languages). Not on this
-  board and ignored: sound cues, reply voice, route and the firmware member.
+  `wake.shortcuts` (empty or one untargeted conversation binding),
+  `assist.confirmation` (`bark`, `tone`, `speech` or `silent`),
+  `assist.max_followups`, `audio.volume`, `display.design`, `firmware` and
+  `locale` (`en`, `de`, `es`, `fr`, `zh-Hans`, `ar`, `hi`).
+  Listening cues, reply voice and route settings are ignored.
   An invalid value rejects the whole revision and is reported in
   `sync.rejected_revision` and `reject_reason`.
 - An account revision below the applied one is first taken for a lagging read;
@@ -246,11 +257,19 @@ Tap or wake word to the server's `listening`: about 2 s once warm, against
 
 ## Wake word
 
-Settings and `KBX wake` select Off, Kombify, Hey Kombify, Hey Kubi or Hey
-Jarvis (persisted). The default is **Hey Jarvis**: on 2026-10-22 the
-kombify-trained models stayed far below their cutoffs on voices outside their
-training TTS. The same clips gave identical results on the device and with
-the training frontend on a PC, so the device pipeline is not the cause:
+With no stored choice the primary word is **Hey Kubi** for Assist and
+the second is **kombify** for Voice Agent (D-2027-01-01-04). Settings let you
+turn off detection while retaining the two choices, or disable only the
+second phrase. `KBX wake` sets the primary or turns detection off.
+
+Both models share the microphone and the audio frontend. The primary model
+and capture buffers get memory first. If the second model does not fit, Assist
+remains available. The check-in reports `wake.ready` and `wake.shortcut_ready`
+from the last load of this configuration, including while TLS uses that RAM.
+
+The following measurements are from the single-model build on 2026-10-22.
+The same clips gave identical results on the device and with the training
+frontend on a PC.
 
 | Clip | Model | Window max | Cutoff |
 | --- | --- | --- | --- |
@@ -262,8 +281,8 @@ the training frontend on a PC, so the device pipeline is not the cause:
 | "Hey Kubi", German / English | Hey Kubi | <= 0.08 | 0.998 |
 | "Hey Kombify", German | Hey Kubi | 0.90 | 0.998 |
 
-Inference costs about 6 ms per 30 ms window (20 % CPU, task priority above
-LVGL). The engine (36 to 42 KB) is unloaded while a turn, the idle upkeep or
+That single-model build took about 6 ms per 30 ms window (20 % CPU, task
+priority above LVGL) and 36 to 42 KB. The engine is unloaded while a turn, the idle upkeep or
 a microphone diagnostic runs, so the TLS handshakes keep their RAM. Wake
 verification runs as a second stage in
 SpeechKit (low on-device cutoff, server check before the provider starts).
@@ -282,7 +301,7 @@ The device side of the two-stage wake word:
 - **Learning that the server verifies:** a wake turn that was asked for its pre-roll (`state: verifying`) marks the server as verifying, persisted (`c6_voice/verifies`). Only then does the engine use the candidate cutoff. A turn unlearns it only when the server answered `listening` without `verifying` and the turn ended without an error, never on a 503, limit, budget or auth error. Until 2026-10-25 the check read the socket flag after `ws_close()` had cleared it, so the candidate cutoff never engaged on a real board.
 - **Tuning:** `KBX wake cutoff <0.3-0.999|default>` is the cutoff used alone, `KBX wake cand <...>` the one used while the server verifies (both persisted per board, values above 1.0 only until the next reboot, a damaged stored value is ignored; `KBX wake?` prints both and the one in use). The model's own values stay the default.
 - **Timing:** the log carries `wake word verified|rejected by the server: N ms after the pre-roll request, M ms after the hit`.
-- **Stage-one limits:** the kombify-trained Kombify and Hey Kubi models barely rise above their baseline on unseen voices. Stage one only helps them after retraining.
+- **Stage-one limits:** the October measurements above predate later model changes. Recognition of both phrases together still needs acoustic verification on the board.
 
 ## microSD
 

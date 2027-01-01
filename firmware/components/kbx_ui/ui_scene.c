@@ -33,6 +33,7 @@
 
 #include "audio.h"
 #include "aura_orb.h"
+#include "kubi_view.h"
 #include "battery.h"
 #include "box_status.h"
 #include "caption.h"
@@ -54,6 +55,7 @@
 #include "ui_home.h"
 #include "ui_rim.h"
 #include "wakeword.h"
+#include "wake_pair.h"
 /* What an image can leave out: a board image holds one panel, the host preview
  * all of them. The conditions below are then constant and the unused layout is
  * not linked. */
@@ -114,6 +116,7 @@ static bool s_home;                        /* the room display owns the idle scr
 static uint32_t s_design_idle_since_ms;
 static lv_obj_t *s_chrome, *s_time, *s_wifi, *s_bat;
 static kbx_pill_t s_top;
+static kbx_kubi_view_t s_kubi;
 static lv_obj_t *s_front;                  /* reply or info line */
 static lv_obj_t *s_hint;
 static kbx_pill_t s_pill;
@@ -143,8 +146,7 @@ static uint32_t lead_hex(aura_state_t s)
     return lv_color_to_u32(aura_orb_lead_color(s)) & 0xFFFFFF;
 }
 
-/* The active wake phrase in the device language: with the label for the idle
- * line ("Wake word "Hey Kubi""), or the quoted phrase alone for the pill after
+/* Both active wake words on the idle screen, or the changed phrase alone after
  * a key changed it. False, and nothing to show, while the wake word is
  * switched off. The phrase is a name and stays untranslated, as in the
  * settings. */
@@ -154,52 +156,15 @@ static bool wake_text(char *out, size_t cap, bool with_label)
     wakeword_get_status(&ws);
     if (!ws.enabled) return false;
     const char *phrase = wakeword_phrase_text(wakeword_get_phrase());
-    if (with_label) {
+    const int second = pair_secondary();
+    if (with_label && second >= 0 && pair_ready()) {
+        snprintf(out, cap, i18n_str(I18N_WAKE_PAIR), phrase, wakeword_phrase_text(second));
+    } else if (with_label) {
         snprintf(out, cap, "%s \"%s\"", i18n_str(I18N_UI2_WAKEWORD), phrase);
     } else {
         snprintf(out, cap, "\"%s\"", phrase);
     }
     return true;
-}
-
-/* Fit text into `lines` lines of the caption zone. What does not fit is cut at
- * a whole word and closed with an ellipsis, so the last visible line is never
- * a half word. The buffer holds at least 4 spare bytes after the text. */
-static void caption_fit_h(char *text, const lv_font_t *font, int width, int avail_h, int max_lines)
-{
-    int line_h = lv_font_get_line_height(font);
-    int lines = (avail_h + 4) / (line_h + 4);
-    if (lines < 1) lines = 1;
-    if (lines > max_lines) lines = max_lines;
-    int max_h = lines * line_h + (lines - 1) * 4;
-    lv_point_t sz;
-    lv_text_get_size(&sz, text, font, 0, 4, width, LV_TEXT_FLAG_NONE);
-    if (sz.y <= max_h) return;
-    /* the longest prefix that fits together with the ellipsis (binary search
-     * on the byte position, always on a UTF-8 boundary) */
-    size_t lo = 0, hi = strlen(text);
-    while (lo + 1 < hi) {
-        size_t mid = (lo + hi) / 2;
-        while (mid > lo && ((unsigned char)text[mid] & 0xC0) == 0x80) mid--;
-        if (mid <= lo) break;
-        char sv[4];
-        memcpy(sv, text + mid, 4);
-        memcpy(text + mid, "\xE2\x80\xA6", 4);   /* ellipsis + NUL */
-        lv_text_get_size(&sz, text, font, 0, 4, width, LV_TEXT_FLAG_NONE);
-        memcpy(text + mid, sv, 4);
-        if (sz.y <= max_h) lo = mid; else hi = mid;
-    }
-    size_t cut = lo;
-    /* back to the last whole word when there is a space or a set line break to cut
-     * at; Chinese has no spaces, every character of it (E3 to E9) is a word */
-#define HAN(c) ((unsigned char)(c) >= 0xE3 && (unsigned char)(c) <= 0xE9)
-    size_t k = cut;
-    while (k > 0 && text[k] != ' ' && text[k] != '\n' && !HAN(text[k])) k--;
-    if (k > 0) cut = k < cut && HAN(text[k]) ? k + 3 : k;
-#undef HAN
-    while (cut > 0 && (text[cut - 1] == ' ' || text[cut - 1] == '\n' || text[cut - 1] == ',' || text[cut - 1] == ';' ||
-                       text[cut - 1] == ':')) cut--;
-    memcpy(text + cut, "\xE2\x80\xA6", 4);
 }
 
 /* Room of the front text; a bubble takes its padding off. */
@@ -272,17 +237,26 @@ static lv_obj_t *bubble_create(lv_obj_t *scr, lv_obj_t *label, int max_w)
 /* The user's words: solid ink, paper text. The agent's: outlined, ink text.
  * Between rims the bubble is centred on the front zone; otherwise it stands on
  * the zone's floor, the user's right and the agent's left. */
-static void bubble_style(int kind)
+static void bubble_style(int kind, bool assist)
 {
-    const bool user = kind == NET_WS_CAPTION_INPUT;
-    if (kind == s_cap_kind) return;
+    /* The small line drawing identifies Assist. Let the words occupy the
+     * full width in ink on paper, including the person's spoken command. */
+    static bool was_assist;
+    const bool user = !assist && kind == NET_WS_CAPTION_INPUT;
+    if (kind == s_cap_kind && assist == was_assist) return;
     s_cap_kind = kind;
+    was_assist = assist;
+    lv_obj_set_style_pad_hor(s_bubble, assist ? 0 : BUB_PAD_H, 0);
+    lv_obj_set_style_pad_ver(s_bubble, assist ? 0 : BUB_PAD_V, 0);
+    lv_obj_set_style_max_width(s_front, assist ? P->front_w : front_w(), 0);
+    lv_obj_set_style_text_align(s_front, assist ? LV_TEXT_ALIGN_CENTER : LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_bg_color(s_bubble, lv_color_hex(user ? KBX_COL_TEXT_HI : KBX_COL_BG), 0);
     lv_obj_set_style_border_color(s_bubble, lv_color_hex(KBX_COL_TEXT_HI), 0);
-    lv_obj_set_style_border_width(s_bubble, user ? 0 : 2, 0);
+    lv_obj_set_style_border_width(s_bubble, user || assist ? 0 : 2, 0);
     lv_obj_set_style_text_color(s_front, lv_color_hex(user ? KBX_COL_BG : KBX_COL_TEXT_HI), 0);
-    if (RIMS) {
-        lv_obj_align(s_bubble, LV_ALIGN_CENTER, 0, (int)P->front_cy - (int)P->h / 2);
+    if (assist || RIMS) {
+        const int cy = assist ? kbx_kubi_layout(P).text_cy : P->front_cy;
+        lv_obj_align(s_bubble, LV_ALIGN_CENTER, 0, cy - (int)P->h / 2);
         return;
     }
     const int floor = (int)P->front_cy + P->front_h / 2 - (int)P->h;
@@ -356,7 +330,7 @@ static bool error_tick(bool allowed, bool *retry)
             const i18n_font_size_t fs = sz.y > P->front_h ? I18N_FONT_16 : I18N_FONT_20;
             i18n_style_label(s_err_line, fs);
             i18n_style_label(s_err_btn_lbl, I18N_FONT_16);
-            caption_fit_h(msg, i18n_font(fs), P->front_w, P->front_h, 8);
+            kbx_caption_fit_h(msg, i18n_font(fs), P->front_w, P->front_h, 8);
             lv_label_set_text(s_err_line, msg);
             lv_label_set_text(s_err_btn_lbl, i18n_str(I18N_UI2_RETRY));
             char code[KBX_VOICE_ERROR_SHORT_MAX];
@@ -568,6 +542,14 @@ static void scene_timer_cb(lv_timer_t *timer)
     kbx_set_hidden(s_chrome, RIMS ||
                              !(idle && !err && lv_obj_has_flag(s_top.obj, LV_OBJ_FLAG_HIDDEN)));
 
+    /* Preserve the previous role while the last caption settles. */
+    const bool assist = !checking && !muted && !err && !tr.info && !conversation &&
+        !net_ws_route_switch_active() && sc.aura != AURA_INACTIVE && sc.aura != AURA_ERROR &&
+        (sc.aura != AURA_SETTLING || s_kubi.visible);
+    const kbx_kubi_layout_t layout = kbx_kubi_layout(P);
+    const int text_w = assist ? layout.text_w : front_w();
+    const int text_h = assist ? layout.text_h : front_h();
+
     /* front text: info line > the one current sentence of the live transcript,
      * with the orb dimmed behind it */
     static EXT_RAM_BSS_ATTR char s_cap[CAP_BUF];
@@ -577,7 +559,7 @@ static void scene_timer_cb(lv_timer_t *timer)
     bool front_shown = false;
     if (tr.info) {
         if (s_cap_info != (int)tr.info_id || relocale) {
-            if (MONO) bubble_style(NET_WS_CAPTION_OUTPUT);
+            if (MONO) bubble_style(NET_WS_CAPTION_OUTPUT, false);
             else lv_obj_set_style_text_color(s_front, lv_color_hex(KBX_COL_TEXT_HI), 0);
             i18n_style_label(s_front, I18N_FONT_18);
             lv_obj_set_style_base_dir(s_front, LV_BASE_DIR_AUTO, 0);
@@ -597,7 +579,7 @@ static void scene_timer_cb(lv_timer_t *timer)
         bool fits = has && (kind == sc.caption ||
                             (sc.caption == NET_WS_CAPTION_OUTPUT && kind == NET_WS_CAPTION_INPUT));
         if (fits) {
-            if (seq != s_cap_seq || relocale) {
+            if (seq != s_cap_seq || relocale || s_kubi.visible != assist) {
                 /* The voice layer keeps only the tail of a very long reply (net_ws
                  * CAPTION_MAX): when no sentence start survives in it, the text begins
                  * inside a word. Start on the next whole word instead. */
@@ -608,14 +590,14 @@ static void scene_timer_cb(lv_timer_t *timer)
                     char *sp = strchr(buf, ' ');
                     if (sp && sp - buf < 32) memmove(buf, sp + 1, strlen(sp + 1) + 1);
                 }
-                const lv_font_t *f = caption_font_for(buf, front_w(), front_h());
+                const lv_font_t *f = caption_font_for(buf, text_w, text_h);
                 if (lv_obj_get_style_text_font(s_front, 0) != f) lv_obj_set_style_text_font(s_front, f, 0);
                 s_cap_unreadable = kbx_caption_unreadable(buf, f);
-                kbx_caption_wrap(buf, sizeof(buf) - 4, f, front_w());
-                caption_fit_h(buf, f, front_w(), front_h(), FRONT_LINES_MAX);
+                kbx_caption_wrap(buf, sizeof(buf) - 4, f, text_w);
+                kbx_caption_fit_h(buf, f, text_w, text_h, FRONT_LINES_MAX);
                 strlcpy(s_cap, buf, sizeof(s_cap));
                 if (MONO) {
-                    bubble_style(kind);
+                    bubble_style(kind, assist);
                 } else {
                     bool partial = kind == NET_WS_CAPTION_INPUT && !final && sc.aura == AURA_LISTENING;
                     lv_obj_set_style_text_color(s_front,
@@ -628,10 +610,36 @@ static void scene_timer_cb(lv_timer_t *timer)
             front_shown = !s_cap_unreadable;
         }
     }
+    /* Until there is a readable transcript, put the live state where the
+     * words will go. Keep the small status pill for turns with a sentence. */
+    const bool state_in_front = MONO && assist && !front_shown && sc.pill_id != I18N__COUNT;
+    if (state_in_front) {
+        const i18n_id_t state = sc.pill_id == I18N_STATE_LISTENING ? I18N_KUBI_LISTENING : sc.pill_id;
+        if (s_cap_info != (int)state || relocale) {
+            const char *label = i18n_str(state);
+            bubble_style(NET_WS_CAPTION_NONE, true);
+            lv_obj_set_style_text_font(s_front, caption_font_for(label, text_w, text_h), 0);
+            kbx_set_text(s_front, label);
+            s_cap_info = (int)state;
+            s_cap_seq = UINT32_MAX;
+        }
+        front_shown = true;
+    }
+    if (kbx_kubi_show(&s_kubi, P, assist, front_shown)) {
+        aura_orb_set_assist(assist);
+        if (!MONO) lv_obj_set_width(s_front, text_w);
+        if (!MONO || RIMS || assist) {
+            lv_obj_align(MONO ? s_bubble : s_front, LV_ALIGN_CENTER, 0,
+                         (assist ? layout.text_cy : P->front_cy) - (int)P->h / 2);
+        } else {
+            s_cap_kind = NET_WS_CAPTION_NONE;
+            if (front_shown) bubble_style(sc.caption, false);
+        }
+    }
     kbx_set_hidden(MONO ? s_bubble : s_front, !front_shown || err);
     /* the orb steps back behind any front text; the small corner orb of the
      * classic wide layout has none in front of it but a reply */
-    const bool behind = front_shown || err;
+    const bool behind = (front_shown && !(assist && P->shape == KBX_SHAPE_ROUND)) || err;
     aura_orb_set_backdrop(MAY_HOME && P->shape == KBX_SHAPE_WIDE && !RIMS ? front_shown && !err && !tr.info : behind);
 
     /* bottom zone: lock hint > volume > wake phrase (a key changed it) > mute
@@ -673,6 +681,10 @@ static void scene_timer_cb(lv_timer_t *timer)
         kbx_set_hidden(s_pill.obj, true);
         kbx_set_hidden(s_hint, true);
         kbx_pill_set_spinning(&s_pill, false);
+    } else if (state_in_front || (assist && front_shown && P->shape == KBX_SHAPE_ROUND)) {
+        kbx_set_hidden(s_pill.obj, true);
+        kbx_set_hidden(s_hint, true);
+        kbx_pill_set_spinning(&s_pill, false);
     } else if (sc.pill_id != I18N__COUNT) {
         kbx_pill_set_kind(&s_pill, KBX_PILL_NEUTRAL);
         uint32_t dot = !sc.pill_dot ? 0 :
@@ -704,7 +716,7 @@ static void scene_timer_cb(lv_timer_t *timer)
             /* The rims stay; the room climate fills the bottom one while the
              * box is quiet and gives it to the state pill otherwise. */
             ui_rim_tick(quiet && sc.pill_id == I18N__COUNT && !tr.lock && !tr.volume && !wake_pill &&
-                        !muted, muted, conversation ? i18n_str(I18N_CONVERSATION) : NULL);
+                        !muted, muted, conversation ? i18n_str(I18N_CONVERSATION) : NULL, assist);
         } else if (MAY_HOME && s_home) {
             /* Room display while idle; the voice scene owns turns, errors and info.
              * Keep the voice scene while the reply's last audio still plays. */
@@ -773,12 +785,13 @@ void ui_scene_build(lv_display_t *disp)
     lv_obj_add_flag(s_top.obj, LV_OBJ_FLAG_HIDDEN);
 
     /* the text in front of the dimmed orb; on the 1-bit panel in a bubble */
+    kbx_kubi_create(&s_kubi, scr);
     s_front = kbx_text_block(scr, I18N_FONT_20, KBX_COL_TEXT_HI, P->front_w);
     lv_obj_align(s_front, LV_ALIGN_CENTER, 0, at_y(P->front_cy));
     lv_obj_add_flag(s_front, LV_OBJ_FLAG_HIDDEN);
     if (MONO) {
         s_bubble = bubble_create(scr, s_front, P->front_w);
-        bubble_style(NET_WS_CAPTION_OUTPUT);
+        bubble_style(NET_WS_CAPTION_OUTPUT, false);
     }
 
     kbx_pill_create(&s_pill, scr);
@@ -796,6 +809,13 @@ void ui_scene_build(lv_display_t *disp)
          * mark and the bottom rim */
         s_wake = kbx_label(scr, I18N_FONT_16, KBX_COL_TEXT_MID);
         lv_obj_set_style_max_width(s_wake, P->pill_w, 0);
+        if (MONO && RIMS) {
+            /* The watch glow reaches the hint line. Knock it out behind
+             * the words so no dither lands inside a letter. */
+            lv_obj_set_style_bg_color(s_wake, lv_color_hex(KBX_COL_BG), 0);
+            lv_obj_set_style_bg_opa(s_wake, LV_OPA_COVER, 0);
+            lv_obj_set_style_pad_hor(s_wake, 4, 0);
+        }
         lv_label_set_long_mode(s_wake, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_align(s_wake, LV_ALIGN_CENTER, 0, at_y(P->hint_cy));
         lv_obj_add_flag(s_wake, LV_OBJ_FLAG_HIDDEN);

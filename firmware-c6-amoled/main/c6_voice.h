@@ -34,7 +34,7 @@ void c6_voice_tap(void);
  * the device phrase id and score the detector's window mean; both go to the
  * server's second-stage check. A silent candidate keeps the display idle until
  * the server found the phrase. */
-void c6_voice_wake(const char *phrase, float score, bool silent);
+void c6_voice_wake(const char *phrase, float score, bool silent, bool conversation);
 /* A silent candidate is being checked: the display stays idle. A tap
  * meanwhile confirms the turn. */
 bool c6_voice_wake_checking(void);
@@ -44,8 +44,8 @@ bool c6_voice_server_verifies(void);
 /* Wake engine, while idle: append 20 ms to the 1.5 s pre-roll. */
 void c6_voice_preroll_push(const int16_t *pcm);
 c6_voice_state_t c6_voice_state(void);
-/* The Companion holds the current turn (spoken Companion request, front door
- * route_switch): its answer takes longer than the quick one. */
+/* Show the personal Companion for a conversation or an explicit handover,
+ * and Kubi for a one-shot Assist interaction. */
 bool c6_voice_companion(void);
 /* Test console: feed a front-door receipt of kind "route" (arg = utterance)
  * or "mode" (arg = oneshot|conversation) for the open session. */

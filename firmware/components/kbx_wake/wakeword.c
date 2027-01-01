@@ -81,8 +81,8 @@ static const mww_src_t k_mww[] = {
 };
 
 /* Offered phrases (the released set). Only these models are packed into
- * the image (main/CMakeLists.txt) and only the selected one is built.
- * Index 0 is the default. A hand-set threshold and the learned offset are kept
+ * the image (main/CMakeLists.txt). The selected microWakeWord models share
+ * a frontend. A hand-set threshold and the learned offset are kept
  * per phrase and bound to its model (tag_key: phrase index plus the model tag).
  * NVS stores the index: append new phrases, never reorder.
  *
@@ -119,8 +119,8 @@ static const phrase_t k_phrases[] = {
      * candidate: stage-one cutoff where the server verifies the phrase before
      * it connects a provider (two-stage wake word, S5). Raised above 0.50 to
      * avoid excessive false ambient candidates while keeping strong recall. */
-    { "kombify",     "Kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     KBX_MWW_KOMBIFY_TAG, KBX_MWW_KOMBIFY_CUTOFF,     0.65f, 0, false },
-    { "hey_kombify", "Hey Kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", KBX_MWW_HEY_KOMBIFY_TAG, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.65f, 1, false },
+    { "kombify",     "kombify",     WAKE_ENGINE_MWW, "kombify.tflite",     KBX_MWW_KOMBIFY_TAG, KBX_MWW_KOMBIFY_CUTOFF,     0.65f, 0, false },
+    { "hey_kombify", "Hey kombify", WAKE_ENGINE_MWW, "hey_kombify.tflite", KBX_MWW_HEY_KOMBIFY_TAG, KBX_MWW_HEY_KOMBIFY_CUTOFF, 0.65f, 1, false },
     { "hey_kubi",    "Hey Kubi",    WAKE_ENGINE_MWW, "hey_kubi.tflite",    KBX_MWW_HEY_KUBI_TAG, KBX_MWW_HEY_KUBI_CUTOFF,    0.62f, 2, false },
     { "hey_jarvis",  "Hey Jarvis",  WAKE_ENGINE_MWW, "hey_jarvis.tflite",  KBX_MWW_HEY_JARVIS_TAG,KBX_MWW_HEY_JARVIS_CUTOFF,  0.65f, 3, true },
 };
@@ -190,6 +190,7 @@ static TaskHandle_t s_task;
 static volatile bool s_enabled;
 static volatile bool s_suspended;
 static volatile bool s_ready;
+static volatile bool s_shortcut_ready;
 static volatile bool s_listening;
 static volatile bool s_test;
 static volatile esp_err_t s_error;
@@ -540,30 +541,26 @@ static const char *engine_name(wake_engine_t engine)
     return engine == WAKE_ENGINE_MWW ? "mww" : "esp-sr";
 }
 
+/* The first slot opens Kubi Assist. The second opens the personal
+ * Companion. Explicit primary choices and an explicitly empty second
+ * slot take precedence over the factory pair. */
 static int default_primary_phrase(void)
 {
 #if CONFIG_SPIRAM
     for (int i = 0; i < PHRASE_COUNT; i++) {
-        if (strcmp(k_phrases[i].id, "kombify") == 0) return i;
+        if (!strcmp(k_phrases[i].id, "hey_kubi")) return i;
     }
 #endif
     return 0;
 }
 
-/* Default complementary secondary wakeword on PSRAM boards (ESP32-S3) when no
- * explicit phrase2_v1 or wake.shortcuts override is stored yet:
- *   kombify <-> hey_kubi (and any other MWW primary pairs with hey_kubi).
- * Non-PSRAM boards or ESP-SR primary default to single-model (-1). */
 static int default_secondary_for(int primary_idx)
 {
 #if CONFIG_SPIRAM
-    if (primary_idx < 0 || primary_idx >= PHRASE_COUNT) return -1;
-    if (k_phrases[primary_idx].engine != WAKE_ENGINE_MWW) return -1;
-    const char *want = strcmp(k_phrases[primary_idx].id, "hey_kubi") == 0 ? "kombify" : "hey_kubi";
+    if (primary_idx < 0 || primary_idx >= PHRASE_COUNT ||
+        k_phrases[primary_idx].engine != WAKE_ENGINE_MWW) return -1;
     for (int i = 0; i < PHRASE_COUNT; i++) {
-        if (strcmp(k_phrases[i].id, want) == 0 && k_phrases[i].engine == WAKE_ENGINE_MWW) {
-            return i;
-        }
+        if (i != primary_idx && !strcmp(k_phrases[i].id, "kombify")) return i;
     }
 #else
     (void)primary_idx;
@@ -824,6 +821,7 @@ static void preroll_push(const int16_t *pcm)
 static void engine_destroy(engine_t *e)
 {
     s_ready = false;
+    s_shortcut_ready = false;
     s_listening = false;
     if (e->model) e->wn->destroy(e->model);
     mww_destroy(e->mww);
@@ -992,6 +990,7 @@ out:
     step_t("ready logged");
     engine_reset(e);
     step_t("engine_reset done");
+    s_shortcut_ready = e->mww && e->mww_secondary_phrase >= 0;
     s_ready = true;
     return ESP_OK;
 }
@@ -1403,6 +1402,7 @@ static void detector_task(void *arg)
          * overridden by an explicit wake.shortcuts binding in net_ws.c. */
         const bool candidate = candidate_mode_for(hit_idx);
         net_ws_wake_t wake = {
+            .detected_phrase = k_phrases[hit_idx].id,
             .phrase = candidate ? k_phrases[hit_idx].id : NULL,
             .score = candidate ? mean : 0.0f,
             .preroll = candidate && s_preroll ? s_preroll : NULL,
@@ -1422,7 +1422,9 @@ static void detector_task(void *arg)
             s_near_at_us = 0;
         }
         if (!s_test && audio_observer_epoch_current(frame.mute_epoch)) {
-            const net_ws_wake_t *cand = (candidate || is_secondary) ? &wake : NULL;
+            /* A locally accepted primary hit is still an Assist wake, even
+             * when no pre-roll needs a server verdict. */
+            const net_ws_wake_t *cand = &wake;
             if (barge && candidate)
                 ESP_LOGI(TAG, "wake: confident hit %.3f (>= %.3f) barges in during the reply",
                          (double)mean, (double)local_bar);
@@ -1658,6 +1660,7 @@ void wakeword_get_status(wakeword_status_t *st)
     portENTER_CRITICAL(&s_mux);
     st->enabled = s_enabled;
     st->ready = s_ready;
+    st->shortcut_ready = s_shortcut_ready;
     st->listening = s_listening;
     st->test_mode = s_test;
     st->error = s_error;
@@ -1732,18 +1735,24 @@ esp_err_t wakeword_set_phrase_id(const char *id)
     return ESP_ERR_INVALID_ARG;
 }
 
+bool wakeword_can_pair(int index)
+{
+    return index >= 0 && index < PHRASE_COUNT && k_phrases[index].engine == WAKE_ENGINE_MWW;
+}
+
 int wakeword_get_secondary_phrase(void)
 {
     int pending = s_phrase2_pending;
-    if (pending != -2) return pending;
-    if (!s_phrase2_explicit) return default_secondary_for(wakeword_get_phrase());
-    return s_phrase2;
+    const int primary = wakeword_get_phrase();
+    if (!wakeword_can_pair(primary)) return -1;
+    if (pending == -2) pending = s_phrase2_explicit ? s_phrase2 : default_secondary_for(primary);
+    return pending == primary ? -1 : pending;
 }
 
 esp_err_t wakeword_set_secondary_phrase(int index)
 {
     if (index < -1 || index >= PHRASE_COUNT) return ESP_ERR_INVALID_ARG;
-    if (index >= 0 && k_phrases[index].engine != WAKE_ENGINE_MWW) return ESP_ERR_INVALID_ARG;
+    if (index >= 0 && !wakeword_can_pair(index)) return ESP_ERR_INVALID_ARG;
     if (index == wakeword_get_phrase()) index = -1;
     if (s_phrase2_explicit && index == wakeword_get_secondary_phrase()) return ESP_OK;
     if (!s_task) {

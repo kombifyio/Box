@@ -115,7 +115,8 @@ bool net_ws_talk_start(void);
  * phrase itself. With silent set the box records at once but chimes only when
  * the server found the phrase; without it the session ends unnoticed. */
 typedef struct {
-    const char *phrase;      /* wakeword_phrase_id() of the candidate */
+    const char *detected_phrase; /* local binding, never set for a speech-only interruption */
+    const char *phrase;      /* only for a candidate that needs server verification */
     float score;             /* detector confidence (0 when the engine has none) */
     const int16_t *preroll;  /* 16 kHz S16LE mono, oldest first, 20 ms frames */
     size_t preroll_frames;

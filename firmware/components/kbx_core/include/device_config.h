@@ -9,7 +9,9 @@
  *
  * Document (desired part, the only part the box applies):
  *   {"schema":"speechkit.box_settings.v1","revision":7,
- *    "wake":{"enabled":true,"phrase":"jarvis"},"assist":{"max_followups":3}}
+ *    "wake":{"enabled":true,"phrase":"hey_kubi",
+ *            "shortcuts":[{"phrase":"kombify","mode":"conversation"}]},
+ *    "assist":{"max_followups":3,"confirmation":"bark"}}
  *   - schema must match exactly; revision is the account document revision
  *     (Gateway ETag "v<n>"), 1 ... 2^31-1.
  *   - wake.enabled (bool) and wake.phrase (an id this firmware offers, see
@@ -29,15 +31,13 @@
  *     the budget never refuses or ends a spoken turn (D-2026-12-09-02 rule 2).
  *   - assist.conversation (bool, optional, default on) and assist.turn_max_s
  *     (integer 30-3600, optional, default 120): conversation mode as the
- *     default of every tap (KBX assist conversation; a wake word starts
- *     Assist) and how
- *     long one request may run (KBX assist turnmax). Both are applied and
- *     reported when a document carries them, but the account contract
- *     (platform/standards/connect/connect-edge-device.v1.schema.json, Gateway
- *     validator) does not admit the two fields yet and bounds max_followups
- *     at 3; a device-local value is never written back above that bound.
- *     Until the contract admits them, the reported part and `supports` list
- *     them and Studio's rows are the follow-up (UI owed).
+ *     default of every tap (KBX assist conversation) and how long one
+ *     request may run (KBX assist turnmax). The primary wake word opens
+ *     Assist. The second model follows wake.shortcuts, defaulting to a
+ *     conversation. An empty array turns the second model off.
+ *   - assist.confirmation ("bark" | "tone" | "speech" | "silent", default
+ *     "bark") selects the reply for completed one-shot actions. Questions
+ *     and errors keep their spoken replies.
  *   - assist.sound_cues (bool, optional, default on) and
  *     assist.sound_cue_style ("chime" | "pop" | "glass" | "bell", optional, default
  *     "chime"): listening earcons (KBX sound cues). The reported part lists
@@ -184,6 +184,9 @@ void device_config_feed(device_config_feed_t *out);
  * when the phrase has no binding: the caller then uses the default target
  * and the default entry mode. */
 bool device_config_wake_shortcut(const char *phrase, device_config_wake_shortcut_t *out);
+/* The device's two simple selectors never rewrite custom account bindings. */
+bool device_config_simple_wake_pair(void);
+esp_err_t device_config_set_conversation_phrase(int index);
 /* True when local minute-of-day lies in the quiet hours (from inclusive, to
  * exclusive; a range over midnight wraps). */
 bool device_config_feed_quiet_now(const device_config_feed_t *feed, int minute_of_day);

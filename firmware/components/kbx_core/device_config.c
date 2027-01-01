@@ -8,6 +8,7 @@
  * on the FreeRTOS timer task.
  */
 #include "device_config.h"
+#include "assist_confirmation.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,6 +91,7 @@ static void persist_async(void)
 
 esp_err_t device_config_init(void)
 {
+    kbx_confirmation_load();
     if (!s_apply_lock) s_apply_lock = xSemaphoreCreateMutex();
     if (!s_apply_lock) return ESP_ERR_NO_MEM;
     nvs_handle_t h;
@@ -143,6 +145,12 @@ static bool phrase_offered(const char *id)
     return false;
 }
 
+static bool simple_pair(const device_config_wake_shortcut_t *slots, uint8_t count, const char *primary)
+{
+    return !count || (count == 1 && slots[0].conversation && !slots[0].target[0] &&
+                      primary && strcmp(primary, slots[0].phrase));
+}
+
 /* Keep the first non-primary microWakeWord shortcut bound to the detector's
  * secondary slot so primary + shortcut listen concurrently on one frontend. */
 static void sync_secondary_phrase_from_shortcuts(void)
@@ -186,6 +194,8 @@ typedef struct {
     bool conversation;
     bool has_turn_max;
     unsigned turn_max_s;
+    bool has_confirmation;
+    int confirmation;
     bool has_cues;
     bool cues;
     bool has_cue_style;
@@ -354,6 +364,7 @@ static const char *parse_desired(const char *json, size_t len, desired_t *d)
         const cJSON *mf = assist ? cJSON_GetObjectItemCaseSensitive(assist, "max_followups") : NULL;
         const cJSON *cv = assist ? cJSON_GetObjectItemCaseSensitive(assist, "conversation") : NULL;
         const cJSON *tm = assist ? cJSON_GetObjectItemCaseSensitive(assist, "turn_max_s") : NULL;
+        const cJSON *confirmation = assist ? cJSON_GetObjectItemCaseSensitive(assist, "confirmation") : NULL;
         const cJSON *sc = assist ? cJSON_GetObjectItemCaseSensitive(assist, "sound_cues") : NULL;
         const cJSON *ss = assist ? cJSON_GetObjectItemCaseSensitive(assist, "sound_cue_style") : NULL;
         const cJSON *vo = assist ? cJSON_GetObjectItemCaseSensitive(assist, "voice") : NULL;
@@ -396,6 +407,8 @@ static const char *parse_desired(const char *json, size_t len, desired_t *d)
         } else if (tm && (!cJSON_IsNumber(tm) || tm->valuedouble < 30.0 || tm->valuedouble > 3600.0 ||
                           tm->valuedouble != (double)(int)tm->valuedouble)) {
             reason = "assist.turn_max_s";
+        } else if (confirmation && (!cJSON_IsString(confirmation) || kbx_confirmation_parse(confirmation->valuestring) < 0)) {
+            reason = "assist.confirmation";
         } else if (sc && !cJSON_IsBool(sc)) {
             reason = "assist.sound_cues";
         } else if (ss && !style_ok) {
@@ -471,6 +484,10 @@ static const char *parse_desired(const char *json, size_t len, desired_t *d)
             if (tm) {
                 d->has_turn_max = true;
                 d->turn_max_s = (unsigned)tm->valuedouble;
+            }
+            if (confirmation) {
+                d->has_confirmation = true;
+                d->confirmation = kbx_confirmation_parse(confirmation->valuestring);
             }
             if (sc) {
                 d->has_cues = true;
@@ -551,6 +568,11 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
     } else if (dp->revision == applied) {
         outcome = DEVICE_CONFIG_CURRENT;
     } else {
+        if (dp->has_confirmation && kbx_confirmation_set(dp->confirmation) != ESP_OK) {
+            if (reason) *reason = "assist.confirmation";
+            xSemaphoreGive(s_apply_lock);
+            return DEVICE_CONFIG_REJECTED;
+        }
         /* Phrase first, so enabling builds the selected model. */
         if (dp->has_phrase) {
             const char *current = wakeword_phrase_id(wakeword_get_phrase());
@@ -598,7 +620,8 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
          * or above the applied revision, member by member). A reset since this
          * apply began (another account) discards the whole document. */
         bool dropped = false;
-        bool had_shortcuts = false;
+        bool sync_shortcuts = false;
+        const char *primary = dp->has_phrase ? dp->phrase : wakeword_phrase_id(wakeword_get_phrase());
         taskENTER_CRITICAL(&s_lock);
         if (s_gen != gen) {
             outcome = DEVICE_CONFIG_STALE;
@@ -618,13 +641,15 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
         if (dp->has_fw_request) s_fw.update_request = dp->fw_request;
         if (dp->has_fw_target || dp->has_fw_auto || dp->has_fw_request) s_fw.valid = true;
         s_fw.revision = dp->revision;
-        had_shortcuts = s_shortcut_count > 0;
-        if (dp->has_shortcuts) {
-            /* The shortcut member is whole: what it omits is the default. */
+        /* A check-in can echo the old document just before a local
+         * write-back. Never undo that edit at the same revision. Routed
+         * shortcuts still have to be restored from the account at boot. */
+        const bool keep_local = outcome == DEVICE_CONFIG_CURRENT && s_pending &&
+            simple_pair(dp->shortcuts, dp->shortcut_count, primary);
+        if (!keep_local) {
+            sync_shortcuts = dp->has_shortcuts || s_shortcut_count > 0;
             s_shortcut_count = dp->shortcut_count;
             for (uint8_t i = 0; i < dp->shortcut_count; i++) s_shortcuts[i] = dp->shortcuts[i];
-        } else {
-            s_shortcut_count = 0;
         }
         if (dp->has_feed) {
             /* The feed member is whole: what it omits is the default. */
@@ -643,7 +668,7 @@ static device_config_outcome_t apply_json_with(desired_t *dp, const char *json, 
             s_feed.quiet_to_min = 0;
         }
         taskEXIT_CRITICAL(&s_lock);
-        if (dp->has_shortcuts || had_shortcuts) {
+        if (sync_shortcuts) {
             sync_secondary_phrase_from_shortcuts();
         }
         persist_async();
@@ -824,6 +849,39 @@ bool device_config_wake_shortcut(const char *phrase, device_config_wake_shortcut
     return found;
 }
 
+bool device_config_simple_wake_pair(void)
+{
+    const char *primary = wakeword_phrase_id(wakeword_get_phrase());
+    taskENTER_CRITICAL(&s_lock);
+    const bool simple = simple_pair(s_shortcuts, s_shortcut_count, primary);
+    taskEXIT_CRITICAL(&s_lock);
+    return simple;
+}
+
+/* Called from the settings worker. Serialize with account revisions, and
+ * change the shortcut and its local detector together. */
+esp_err_t device_config_set_conversation_phrase(int index)
+{
+    if (!s_apply_lock || xSemaphoreTake(s_apply_lock, portMAX_DELAY) != pdTRUE) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    const int primary = wakeword_get_phrase();
+    if (device_config_simple_wake_pair() && (index == -1 ||
+        (index != primary && wakeword_can_pair(primary) && wakeword_can_pair(index)))) {
+        err = wakeword_set_secondary_phrase(index);
+        if (err == ESP_OK) {
+            device_config_wake_shortcut_t slot = { .conversation = true };
+            if (index >= 0) strlcpy(slot.phrase, wakeword_phrase_id(index), sizeof(slot.phrase));
+            taskENTER_CRITICAL(&s_lock);
+            s_shortcut_count = index < 0 ? 0 : 1;
+            s_shortcuts[0] = slot;
+            taskEXIT_CRITICAL(&s_lock);
+            device_config_note_local_change();
+        }
+    }
+    xSemaphoreGive(s_apply_lock);
+    return err;
+}
+
 void device_config_get_state(device_config_state_t *out)
 {
     if (!out) return;
@@ -835,6 +893,41 @@ void device_config_get_state(device_config_state_t *out)
     taskEXIT_CRITICAL(&s_lock);
 }
 
+/* One representation for reported state and write-back. Include a factory
+ * conversation slot, preserve an explicit empty list and omit an unbound
+ * target (the empty string is not a valid assistant id). */
+static int shortcut_entries(char *out, size_t capacity)
+{
+    device_config_wake_shortcut_t *sc = heap_caps_calloc(DEVICE_CONFIG_SHORTCUT_MAX, sizeof(*sc),
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!sc || !capacity) { free(sc); return -1; }
+    taskENTER_CRITICAL(&s_lock);
+    uint8_t count = s_shortcut_count;
+    memcpy(sc, s_shortcuts, count * sizeof(*sc));
+    taskEXIT_CRITICAL(&s_lock);
+    if (!count) {
+        const int secondary = wakeword_get_secondary_phrase();
+        const char *phrase = secondary < 0 ? NULL : wakeword_phrase_id(secondary);
+        if (phrase) {
+            strlcpy(sc[0].phrase, phrase, sizeof(sc[0].phrase));
+            sc[0].conversation = true;
+            count = 1;
+        }
+    }
+    out[0] = '\0';
+    size_t used = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        bool targeted = sc[i].target[0] != '\0';
+        int n = snprintf(out + used, capacity - used, "%s{\"phrase\":\"%s\"%s%s%s,\"mode\":\"%s\"}",
+                         i ? "," : "", sc[i].phrase, targeted ? ",\"target\":\"" : "",
+                         sc[i].target, targeted ? "\"" : "", sc[i].conversation ? "conversation" : "oneshot");
+        if (n < 0 || (size_t)n >= capacity - used) { free(sc); return -1; }
+        used += (size_t)n;
+    }
+    free(sc);
+    return (int)used;
+}
+
 size_t device_config_local_json(char *out, size_t capacity)
 {
     if (!out || capacity == 0) return 0;
@@ -843,67 +936,28 @@ size_t device_config_local_json(char *out, size_t capacity)
     const char *phrase = wakeword_phrase_id(wakeword_get_phrase());
     wakeword_sensitivity_t ws;
     wakeword_get_sensitivity(&ws);
-    /* The wakeword shortcuts are account-owned like the firmware policy: the
-     * board echoes what the account holds so a write-back never clears them. */
-    /* The copy and its JSON are 2 KB: on the heap, since KBX sync body and the
-     * console run this on the 4 KB TinyUSB task stack. A box that cannot hold
-     * them sends no body rather than one that drops the account's shortcuts. */
-    struct { device_config_wake_shortcut_t sc[DEVICE_CONFIG_SHORTCUT_MAX]; char json[1024]; } *w =
-        heap_caps_calloc(1, sizeof(*w), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!w) { out[0] = '\0'; return 0; }
-    device_config_wake_shortcut_t *shortcuts = w->sc;
-    char *shortcuts_json = w->json;
-    const size_t shortcuts_cap = sizeof(w->json);
-    uint8_t shortcut_count = 0;
-    taskENTER_CRITICAL(&s_lock);
-    shortcut_count = s_shortcut_count;
-    for (uint8_t i = 0; i < shortcut_count; i++) shortcuts[i] = s_shortcuts[i];
-    taskEXIT_CRITICAL(&s_lock);
-    size_t used = 0;
-    if (shortcut_count) {
-        int m = snprintf(shortcuts_json, shortcuts_cap, ",\"shortcuts\":[");
-        if (m < 0 || (size_t)m >= shortcuts_cap) m = -1;
-        if (m > 0) {
-            used = (size_t)m;
-            for (uint8_t i = 0; i < shortcut_count; i++) {
-                m = snprintf(shortcuts_json + used, shortcuts_cap - used,
-                             "%s{\"phrase\":\"%s\",\"target\":\"%s\",\"mode\":\"%s\"}",
-                             i ? "," : "", shortcuts[i].phrase, shortcuts[i].target,
-                             shortcuts[i].conversation ? "conversation" : "oneshot");
-                if (m < 0 || (size_t)m >= shortcuts_cap - used) break;
-                used += (size_t)m;
-            }
-            if (m > 0 && (size_t)m < shortcuts_cap - used) {
-                /* used already counts every entry; adding the last length again
-                 * left NULs before the closing bracket and cut the string short */
-                m = snprintf(shortcuts_json + used, shortcuts_cap - used, "]");
-                if (m > 0 && (size_t)m < shortcuts_cap - used) {
-                    used += (size_t)m;
-                    shortcuts_json[used] = '\0';
-                } else {
-                    shortcuts_json[0] = '\0';
-                }
-            } else {
-                shortcuts_json[0] = '\0';
-            }
-        } else {
-            shortcuts_json[0] = '\0';
-        }
+    const size_t cap = DEVICE_CONFIG_SHORTCUT_MAX * (sizeof(device_config_wake_shortcut_t) + 56);
+    char *shortcuts_json = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!shortcuts_json || shortcut_entries(shortcuts_json, cap) < 0) {
+        free(shortcuts_json);
+        out[0] = '\0';
+        return 0;
     }
     int n = snprintf(out, capacity,
-                     "{\"schema\":\"" DEVICE_CONFIG_SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\",\"sensitivity\":%d,\"adaptive\":%s%s},"
-                     "\"assist\":{\"max_followups\":%u,\"sound_cues\":%s,\"sound_cue_style\":\"%s\",\"voice\":\"%s\"},"
+                     "{\"schema\":\"" DEVICE_CONFIG_SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\",\"sensitivity\":%d,\"adaptive\":%s,\"shortcuts\":[%s]},"
+                     "\"assist\":{\"max_followups\":%u,\"conversation\":%s,\"turn_max_s\":%u,\"confirmation\":\"%s\",\"sound_cues\":%s,\"sound_cue_style\":\"%s\",\"voice\":\"%s\"},"
                      "\"audio\":{\"volume\":%u},\"locale\":\"%s\"%s%s%s}",
                      st.enabled ? "true" : "false", phrase ? phrase : "", ws.sensitivity,
                      ws.adaptive ? "true" : "false", shortcuts_json,
-                     net_ws_max_followups(),
+                     net_ws_max_followups(), net_ws_conversation_default() ? "true" : "false",
+                     net_ws_turn_max_seconds(), kbx_confirmation_id(kbx_confirmation_get()),
                      audio_cues_enabled() ? "true" : "false", audio_cue_style_id(audio_cue_style()),
                      net_ws_voice_id(net_ws_voice()),
                      (unsigned)audio_volume(), i18n_locale_tag(i18n_requested_locale()),
                      kbx_design_chosen() ? ",\"display\":{\"design\":\"" : "",
                      kbx_design_chosen() ? kbx_design_id(kbx_design_stored()) : "",
                      kbx_design_chosen() ? "\"}" : "");
-    free(w);
+    free(shortcuts_json);
     if (n < 0 || (size_t)n >= capacity) {
         out[0] = '\0';
         return 0;
@@ -959,8 +1013,6 @@ static int board_identity_json(char *out, size_t capacity)
 size_t device_config_reported_body(char *out, size_t capacity)
 {
     if (!out || capacity == 0) return 0;
-    /* The shortcut copy is 1.2 KB: on the heap (the console runs this on the 4 KB TinyUSB stack). */
-    device_config_wake_shortcut_t *shortcuts = NULL;
     if (kbx_board_mismatch()) {
         /* Another board's image: no setting applies, the dashboard shows the
          * mismatch and no setting rows. */
@@ -980,10 +1032,10 @@ size_t device_config_reported_body(char *out, size_t capacity)
     wakeword_get_sensitivity(&ws);
     size_t used = 0;
     int n = snprintf(out, capacity,
-                     "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"phrase\":\"%s\",\"error\":\"%s\",\"sensitivity\":%d,\"adaptive\":%s,\"cutoff\":%.3f,\"learned\":%.1f,"
+                     "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"shortcut_ready\":%s,\"phrase\":\"%s\",\"error\":\"%s\",\"sensitivity\":%d,\"adaptive\":%s,\"cutoff\":%.3f,\"learned\":%.1f,"
                      "\"stats\":{\"hits\":%u,\"near_misses\":%u,\"verified\":%u,\"rejected\":%u},\"phrases\":[",
                      st.enabled ? "true" : "false", st.ready ? "true" : "false",
-                     phrase ? phrase : "", esp_err_to_name(st.error), ws.sensitivity,
+                     st.shortcut_ready ? "true" : "false", phrase ? phrase : "", esp_err_to_name(st.error), ws.sensitivity,
                      ws.adaptive ? "true" : "false", (double)ws.cutoff, (double)ws.learned,
                      (unsigned)ws.hits, (unsigned)ws.near_misses, (unsigned)ws.verified,
                      (unsigned)ws.rejected);
@@ -1000,31 +1052,16 @@ size_t device_config_reported_body(char *out, size_t capacity)
                  "],\"shortcuts\":[");
     if (n < 0 || (size_t)n >= capacity - used) goto truncated;
     used += (size_t)n;
-    /* The shortcuts the account bound, as the board holds them. The target is
-     * an assistant id the board only names: the mint that carries it goes
-     * through the ordinary registered-assistant authorization. */
-    shortcuts = heap_caps_calloc(DEVICE_CONFIG_SHORTCUT_MAX, sizeof(*shortcuts), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!shortcuts) goto truncated;
-    uint8_t shortcut_count = 0;
-    taskENTER_CRITICAL(&s_lock);
-    shortcut_count = s_shortcut_count;
-    for (uint8_t i = 0; i < shortcut_count; i++) shortcuts[i] = s_shortcuts[i];
-    taskEXIT_CRITICAL(&s_lock);
-    for (uint8_t i = 0; i < shortcut_count; i++) {
-        n = snprintf(out + used, capacity - used,
-                     "%s{\"phrase\":\"%s\",\"target\":\"%s\",\"mode\":\"%s\"}",
-                     i ? "," : "", shortcuts[i].phrase, shortcuts[i].target,
-                     shortcuts[i].conversation ? "conversation" : "oneshot");
-        if (n < 0 || (size_t)n >= capacity - used) goto truncated;
-        used += (size_t)n;
-    }
+    n = shortcut_entries(out + used, capacity - used);
+    if (n < 0) goto truncated;
+    used += (size_t)n;
     n = snprintf(out + used, capacity - used,
                  "]},\"assist\":{\"max_followups\":%u,\"conversation\":%s,\"turn_max_s\":%u,"
-                 "\"sound_cues\":%s,\"sound_cue_style\":\"%s\",\"sound_cue_styles\":[\"chime\",\"pop\",\"glass\",\"bell\"],"
+                 "\"confirmation\":\"%s\",\"sound_cues\":%s,\"sound_cue_style\":\"%s\",\"sound_cue_styles\":[\"chime\",\"pop\",\"glass\",\"bell\"],"
                  "\"voice\":\"%s\",\"voices\":[\"auto\",\"female\",\"male\"]},"
                  "\"audio\":{\"volume\":%u},\"locale\":\"%s\",\"locales\":[",
                  net_ws_max_followups(), net_ws_conversation_default() ? "true" : "false",
-                 net_ws_turn_max_seconds(), audio_cues_enabled() ? "true" : "false",
+                 net_ws_turn_max_seconds(), kbx_confirmation_id(kbx_confirmation_get()), audio_cues_enabled() ? "true" : "false",
                  audio_cue_style_id(audio_cue_style()), net_ws_voice_id(net_ws_voice()),
                  (unsigned)audio_volume(),
                  i18n_locale_tag(i18n_requested_locale()));
@@ -1040,7 +1077,7 @@ size_t device_config_reported_body(char *out, size_t capacity)
                  "],\"display\":{\"design\":\"%s\",\"designs\":[\"classic\",\"watch\"]},"
                  "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"wake.shortcuts\",\"wake.sensitivity\",\"wake.adaptive\","
                  "\"assist.max_followups\","
-                 "\"assist.conversation\",\"assist.turn_max_s\",\"assist.sound_cues\","
+                 "\"assist.conversation\",\"assist.turn_max_s\",\"assist.confirmation\",\"assist.sound_cues\","
                  "\"assist.sound_cue_style\",\"assist.voice\",\"audio.volume\",\"locale\","
                  "\"firmware.channel\",\"firmware.target_version\",\"firmware.auto_update\","
                  "\"firmware.update_request\",\"display.design\",\"feed.popup\",\"feed.quiet_from\",\"feed.quiet_to\"],",
@@ -1052,10 +1089,8 @@ size_t device_config_reported_body(char *out, size_t capacity)
     used += (size_t)n;
     out[used++] = '}';
     out[used] = '\0';
-    free(shortcuts);
     return used;
 truncated:
-    free(shortcuts);
     out[0] = '\0';
     return 0;
 }

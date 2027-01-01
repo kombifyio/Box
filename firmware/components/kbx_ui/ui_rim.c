@@ -40,6 +40,7 @@ extern const lv_font_t kbx_home_44;
 static const kbx_display_profile_t *P;
 static i18n_font_size_t s_date_size, s_date_shown;
 static lv_obj_t *s_date, *s_status, *s_hh, *s_mm, *s_clock, *s_wifi;
+static lv_obj_t *s_bottom_fill;
 static lv_obj_t *s_climate;                 /* bottom rim content, hidden while a pill is shown */
 static lv_obj_t *s_temp, *s_rh;
 static uint32_t s_epoch = UINT32_MAX;
@@ -62,6 +63,7 @@ static lv_obj_t *rim_create(lv_obj_t *scr, bool top)
     const int r = P->rim_h / 2;
     if (P->mono) {
         lv_obj_t *fill = kbx_box(scr);
+        if (!top) s_bottom_fill = fill;
         lv_obj_set_size(fill, P->w, P->rim_h + r);
         lv_obj_set_pos(fill, 0, top ? -r : P->h - P->rim_h);
         lv_obj_set_style_radius(fill, r, 0);
@@ -171,9 +173,10 @@ void ui_rim_build(lv_obj_t *scr)
     }
 }
 
-void ui_rim_tick(bool idle, bool muted, const char *chip)
+void ui_rim_tick(bool idle, bool muted, const char *chip, bool assist)
 {
     if (!s_status) return;
+    if (s_bottom_fill) kbx_set_hidden(s_bottom_fill, assist);
     kbx_set_hidden(s_climate, !idle);
 
     char date[16] = "", hh[8] = "", mm[8] = "", buf[48];

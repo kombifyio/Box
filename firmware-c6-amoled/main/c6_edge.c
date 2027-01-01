@@ -18,6 +18,7 @@
 #include "c6_ota.h"
 #include "c6_voice.h"
 #include "c6_wake.h"
+#include "assist_confirmation.h"
 #include "fw_update_manifest.h"
 #include "i18n.h"
 #include "net_wifi.h"
@@ -52,7 +53,10 @@ static const char *const PHRASE_ID[C6_WAKE_COUNT] = { "kombify", "hey_kombify", 
 
 typedef struct {
     int volume;
-    int wake;            /* c6_wake_phrase_t */
+    bool enabled;
+    int wake;            /* selected even while detection is off */
+    int second;
+    int confirmation;
     int followups;
     int locale;          /* i18n_locale_t: the requested language */
     int design;          /* kbx_design_t: the stored display design */
@@ -245,7 +249,10 @@ static void local_now(local_t *l)
 {
     memset(l, 0, sizeof(*l));   /* padding bytes are hashed */
     l->volume = c6_audio_volume();
-    l->wake = (int)c6_wake_phrase();
+    l->enabled = c6_wake_phrase() != C6_WAKE_OFF;
+    l->wake = (int)c6_wake_selected();
+    l->second = (int)c6_wake_secondary();
+    l->confirmation = (int)kbx_confirmation_get();
     l->followups = (int)c6_voice_max_followups();
     l->locale = (int)i18n_requested_locale();
     l->design = (int)kbx_design_stored();
@@ -253,7 +260,8 @@ static void local_now(local_t *l)
 
 static bool local_differs(const local_t *a, const local_t *b)
 {
-    return a->volume != b->volume || a->wake != b->wake || a->followups != b->followups ||
+    return a->volume != b->volume || a->wake != b->wake || a->enabled != b->enabled ||
+           a->second != b->second || a->confirmation != b->confirmation || a->followups != b->followups ||
            a->locale != b->locale || a->design != b->design;
 }
 
@@ -338,27 +346,37 @@ static void local_watch(int64_t now)
 
 /* ── JSON bodies ─────────────────────────────────────────────────────── */
 
+static void conversation_entry(char out[64], int second)
+{
+    if (second < 0) out[0] = '\0';
+    else snprintf(out, 64, "{\"phrase\":\"%s\",\"mode\":\"conversation\"}", PHRASE_ID[second]);
+}
+
 /* Every language is taken: the box hears and speaks it. The screen shows what
  * its fonts can draw and English otherwise (i18n.h). */
 static size_t reported_body(char *out, size_t cap)
 {
     local_t l;
     local_now(&l);
+    char shortcut[64];
+    conversation_entry(shortcut, l.second);
+    const unsigned ready = c6_wake_ready_slots();
     char locales[64] = "";
     for (int i = 0; i < I18N_LOCALE__COUNT; i++) {
         const size_t at = strlen(locales);
         snprintf(locales + at, sizeof(locales) - at, "%s\"%s\"", i ? "," : "", i18n_locale_tag((i18n_locale_t)i));
     }
     int n = snprintf(out, cap,
-                     "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"phrase\":\"%s\",\"phrases\":[\"%s\",\"%s\",\"%s\",\"%s\"]},"
-                     "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\","
+                     "{\"wake\":{\"enabled\":%s,\"ready\":%s,\"phrase\":\"%s\",\"phrases\":[\"%s\",\"%s\",\"%s\",\"%s\"],\"shortcuts\":[%s],\"shortcut_ready\":%s},"
+                     "\"assist\":{\"max_followups\":%d,\"confirmation\":\"%s\"},\"audio\":{\"volume\":%d},\"locale\":\"%s\","
                      "\"locales\":[%s],\"display\":{\"design\":\"%s\",\"designs\":[\"classic\",\"watch\"]},"
-                     "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"assist.max_followups\",\"audio.volume\",\"locale\","
+                     "\"supports\":[\"wake.enabled\",\"wake.phrase\",\"wake.shortcuts\",\"assist.confirmation\",\"assist.max_followups\",\"audio.volume\",\"locale\","
                      "\"display.design\",\"firmware.update\",\"firmware.channel\",\"firmware.target_version\","
                      "\"firmware.auto_update\",\"firmware.update_request\"]}",
-                     l.wake >= 0 ? "true" : "false", c6_wake_listening() ? "true" : "false",
-                     l.wake >= 0 ? PHRASE_ID[l.wake] : PHRASE_ID[C6_WAKE_HEY_JARVIS], PHRASE_ID[0], PHRASE_ID[1],
-                     PHRASE_ID[2], PHRASE_ID[3], l.followups, l.volume, i18n_locale_tag((i18n_locale_t)l.locale), locales,
+                     l.enabled ? "true" : "false", ready > 0 ? "true" : "false",
+                     PHRASE_ID[l.wake], PHRASE_ID[0], PHRASE_ID[1],
+                     PHRASE_ID[2], PHRASE_ID[3], shortcut, ready > 1 ? "true" : "false",
+                     l.followups, kbx_confirmation_id(l.confirmation), l.volume, i18n_locale_tag((i18n_locale_t)l.locale), locales,
                      kbx_design_id((kbx_design_t)l.design));
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
@@ -372,8 +390,8 @@ static uint32_t local_hash(void)
     uint32_t h = 2166136261u;
     const unsigned char *p = (const unsigned char *)&l;
     for (size_t i = 0; i < sizeof(l); i++) h = (h ^ p[i]) * 16777619u;
-    uint32_t extra[7] = { s_applied, s_pending, s_rejected, (uint32_t)up.state, s_fw_handled,
-                          s_report_installing, wifi_handover_mark() };
+    uint32_t extra[] = { s_applied, s_pending, s_rejected, (uint32_t)up.state, s_fw_handled,
+                          s_report_installing, wifi_handover_mark(), c6_wake_ready_slots() };
     p = (const unsigned char *)extra;
     for (size_t i = 0; i < sizeof(extra); i++) h = (h ^ p[i]) * 16777619u;
     for (const char *s = up.version; *s; s++) h = (h ^ (unsigned char)*s) * 16777619u;
@@ -421,16 +439,18 @@ static bool build_writeback(void)
 {
     local_t l;
     local_now(&l);
+    char shortcut[64];
+    conversation_entry(shortcut, l.second);
     char target[48];
     if (s_fw.has_target) snprintf(target, sizeof(target), "\"%s\"", s_fw.target_version);
     else snprintf(target, sizeof(target), "null");
     int n = snprintf(s_req, sizeof(s_req),
-                     "{\"schema\":\"" SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\"},"
-                     "\"assist\":{\"max_followups\":%d},\"audio\":{\"volume\":%d},\"locale\":\"%s\"%s%s%s,"
+                     "{\"schema\":\"" SCHEMA "\",\"wake\":{\"enabled\":%s,\"phrase\":\"%s\",\"shortcuts\":[%s]},"
+                     "\"assist\":{\"max_followups\":%d,\"confirmation\":\"%s\"},\"audio\":{\"volume\":%d},\"locale\":\"%s\"%s%s%s,"
                      "\"firmware\":{\"channel\":\"stable\",\"target_version\":%s,\"auto_update\":%s,"
                      "\"update_request\":%lu}}",
-                     l.wake >= 0 ? "true" : "false", PHRASE_ID[l.wake >= 0 ? l.wake : C6_WAKE_HEY_JARVIS],
-                     l.followups, l.volume, i18n_locale_tag((i18n_locale_t)l.locale),
+                     l.enabled ? "true" : "false", PHRASE_ID[l.wake], shortcut,
+                     l.followups, kbx_confirmation_id(l.confirmation), l.volume, i18n_locale_tag((i18n_locale_t)l.locale),
                      kbx_design_chosen() ? ",\"display\":{\"design\":\"" : "",
                      kbx_design_chosen() ? kbx_design_id((kbx_design_t)l.design) : "",
                      kbx_design_chosen() ? "\"}" : "",
@@ -452,6 +472,30 @@ static bool locale_known(const cJSON *v)
     for (int i = 0; cJSON_IsString(v) && i < I18N_LOCALE__COUNT; i++)
         if (!strcmp(v->valuestring, i18n_locale_tag((i18n_locale_t)i))) return true;
     return false;
+}
+
+static int phrase_index(const cJSON *id)
+{
+    for (int i = 0; cJSON_IsString(id) && i < C6_WAKE_COUNT; i++)
+        if (!strcmp(id->valuestring, PHRASE_ID[i])) return i;
+    return C6_WAKE_OFF;
+}
+
+/* The C6 has one extra detector for the personal Companion. It cannot
+ * safely turn a routed assistant shortcut into a default conversation. */
+static bool read_shortcut(const cJSON *list, int primary, int *second)
+{
+    if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) > 1) return false;
+    const cJSON *entry = cJSON_GetArrayItem(list, 0);
+    if (!entry) {
+        *second = C6_WAKE_OFF;
+        return true;
+    }
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(entry, "mode");
+    if (!cJSON_IsString(mode) || strcmp(mode->valuestring, "conversation") ||
+        cJSON_GetObjectItemCaseSensitive(entry, "target")) return false;
+    *second = phrase_index(cJSON_GetObjectItemCaseSensitive(entry, "phrase"));
+    return *second >= 0 && *second != primary;
 }
 
 /* Validates the members the C6 has; every other member is ignored. */
@@ -482,6 +526,8 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     const cJSON *audio = cJSON_GetObjectItemCaseSensitive(root, "audio");
     const cJSON *enabled = wake ? cJSON_GetObjectItemCaseSensitive(wake, "enabled") : NULL;
     const cJSON *phrase = wake ? cJSON_GetObjectItemCaseSensitive(wake, "phrase") : NULL;
+    const cJSON *shortcuts = wake ? cJSON_GetObjectItemCaseSensitive(wake, "shortcuts") : NULL;
+    const cJSON *confirmation = assist ? cJSON_GetObjectItemCaseSensitive(assist, "confirmation") : NULL;
     const cJSON *mf = assist ? cJSON_GetObjectItemCaseSensitive(assist, "max_followups") : NULL;
     const cJSON *vol = audio ? cJSON_GetObjectItemCaseSensitive(audio, "volume") : NULL;
     const cJSON *locale = cJSON_GetObjectItemCaseSensitive(root, "locale");
@@ -493,11 +539,16 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
     const cJSON *fwau = cJSON_IsObject(firmware) ? cJSON_GetObjectItemCaseSensitive(firmware, "auto_update") : NULL;
     const cJSON *fwrq = cJSON_IsObject(firmware) ? cJSON_GetObjectItemCaseSensitive(firmware, "update_request") : NULL;
     kbx_design_t design = KBX_DESIGN_WATCH;
-    int phrase_idx = -1;
-    for (int i = 0; phrase && cJSON_IsString(phrase) && i < C6_WAKE_COUNT; i++)
-        if (!strcmp(phrase->valuestring, PHRASE_ID[i])) phrase_idx = i;
-    if (enabled && !cJSON_IsBool(enabled)) *reason = "wake.enabled";
-    else if (phrase && phrase_idx < 0) *reason = "wake.phrase";
+    int primary = phrase ? phrase_index(phrase) : (int)c6_wake_selected();
+    int second = (int)c6_wake_secondary();
+    if (second == primary) second = C6_WAKE_OFF;
+    if (wake && !cJSON_IsObject(wake)) *reason = "wake";
+    else if (assist && !cJSON_IsObject(assist)) *reason = "assist";
+    else if (enabled && !cJSON_IsBool(enabled)) *reason = "wake.enabled";
+    else if (primary < 0) *reason = "wake.phrase";
+    else if (shortcuts && !read_shortcut(shortcuts, primary, &second)) *reason = "wake.shortcuts";
+    else if (confirmation && (!cJSON_IsString(confirmation) || kbx_confirmation_parse(confirmation->valuestring) < 0))
+        *reason = "assist.confirmation";
     else if (mf && !whole(mf, 3.0)) *reason = "assist.max_followups";
     else if (vol && !whole(vol, 100.0)) *reason = "audio.volume";
     else if (locale && !locale_known(locale)) *reason = "locale";
@@ -518,13 +569,14 @@ static outcome_t apply_document(const char *json, size_t len, uint32_t *revision
         out = CURRENT;
         goto done;
     }
-    /* Phrase before enabled, so enabling picks the selected model. */
-    if (cJSON_IsFalse(enabled)) {
-        c6_wake_set_phrase(C6_WAKE_OFF);
-    } else if (phrase_idx >= 0) {
-        if (c6_wake_phrase() != (c6_wake_phrase_t)phrase_idx) c6_wake_set_phrase((c6_wake_phrase_t)phrase_idx);
-    } else if (cJSON_IsTrue(enabled) && c6_wake_phrase() == C6_WAKE_OFF) {
-        c6_wake_set_phrase(C6_WAKE_HEY_JARVIS);
+    if (confirmation && kbx_confirmation_set(kbx_confirmation_parse(confirmation->valuestring)) != ESP_OK) {
+        *reason = "assist.confirmation";
+        goto done;
+    }
+    const bool armed = enabled ? cJSON_IsTrue(enabled) : c6_wake_phrase() != C6_WAKE_OFF;
+    if (wake && c6_wake_configure(armed, primary, second) != ESP_OK) {
+        *reason = "wake";
+        goto done;
     }
     if (mf && c6_voice_max_followups() != (unsigned)mf->valuedouble) c6_voice_set_max_followups((unsigned)mf->valuedouble);
     if (vol && (unsigned)c6_audio_volume() != (unsigned)vol->valuedouble) c6_audio_set_volume((int)vol->valuedouble);
@@ -820,6 +872,7 @@ static due_t compute_due(void)
 
 void c6_edge_init(void)
 {
+    kbx_confirmation_load();
     kbx_design_init(KBX_DESIGN_WATCH);   /* the C6 defaults to the watch design */
     load_state();
     s_next_auto_us = esp_timer_get_time() + AUTO_UPDATE_FIRST_US;
